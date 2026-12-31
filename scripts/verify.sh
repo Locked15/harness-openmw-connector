@@ -2,14 +2,14 @@
 set -eu
 cd "$(dirname "$0")/.."
 cargo fmt --check
-cargo test --locked
-cargo clippy --locked --all-targets -- -D warnings
-cargo run --locked --quiet -- contracts
-cargo run --locked --quiet -- check-profile profiles/litellm.example.toml
-cargo run --locked --quiet -- check-gateway profiles/offline.toml --mock
+cargo test --locked --features dev-cli
+cargo clippy --locked --features dev-cli --all-targets -- -D warnings
+cargo run --locked --features dev-cli --quiet -- contracts
+cargo run --locked --features dev-cli --quiet -- check-profile profiles/litellm.example.toml
+cargo run --locked --features dev-cli --quiet -- check-gateway profiles/offline.toml --mock
 temp=$(mktemp -d)
 trap 'rm -f "$temp/commands.txt"; rmdir "$temp"' EXIT
-cargo run --locked --quiet -- replay > "$temp/commands.txt"
+cargo run --locked --features dev-cli --quiet -- replay > "$temp/commands.txt"
 lua tests/lua_smoke.lua "$temp/commands.txt"
 lua tests/lua_follow.lua
 python3 -B scripts/test_probe.py

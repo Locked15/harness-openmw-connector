@@ -389,6 +389,16 @@ struct Exchange {
     published: Instant,
 }
 
+// Dropped after the sender, so the worker can finish before library unload.
+struct Worker(Option<thread::JoinHandle<()>>);
+impl Drop for Worker {
+    fn drop(&mut self) {
+        if let Some(thread) = self.0.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 struct Adapter {
     awaiting_receipt: VecDeque<Exchange>,
     world: world::World,
@@ -397,6 +407,7 @@ struct Adapter {
     english: bool,
     outgoing: mpsc::SyncSender<Arc<Job>>,
     incoming: mpsc::Receiver<(String, Answer)>,
+    _worker: Worker,
 }
 
 impl Adapter {
@@ -405,7 +416,7 @@ impl Adapter {
         let (results, incoming) = mpsc::channel();
         // Keep at most one HTTP call in flight and one current snapshot. A newer
         // request can be answered locally even if an old HTTP call has stalled.
-        thread::spawn(move || {
+        let worker = thread::spawn(move || {
             let mut budget = lines::Budget::new(limit);
             for job in jobs {
                 let text = if matches!(job.request.kind, Kind::Click | Kind::Preview) {
@@ -424,6 +435,7 @@ impl Adapter {
             seen: HashSet::new(),
             pending: None,
             english,
+            _worker: Worker(Some(worker)),
             outgoing,
             incoming,
         }
@@ -556,6 +568,24 @@ impl Adapter {
         }
         Ok(())
     }
+}
+
+pub(crate) fn serve_library(
+    dir: &Path,
+    profile: &str,
+    live: bool,
+    running: extern "C" fn() -> i32,
+    ready: extern "C" fn(),
+) -> Result<()> {
+    let mut connection = Connection::open(dir, profile, live, false, None, None)?;
+    let mut memory = Memory::open(":memory:")?;
+    let mut stamp = snapshot(&dir.join("reset.txt"))?;
+    ready();
+    while running() == 1 {
+        connection.standalone(&mut memory, &mut stamp)?;
+        thread::sleep(INTERVAL);
+    }
+    Ok(())
 }
 
 pub fn run(args: &[String]) -> Result<()> {

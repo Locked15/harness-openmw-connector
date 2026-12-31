@@ -1,6 +1,6 @@
 # Совместимость компонентов
 
-Версии пакетов ядра, коннектора и [OMWSE](https://github.com/Locked15/omwse/tree/develop) меняются независимо. Команда `cargo run --locked -- contracts` показывает версию коннектора, встроенное ядро, требования к нему и поддерживаемый протокол расширителя. Она не читает профиль, не запускает OpenMW и не проверяет наличие OMWSE на компьютере.
+Версии пакетов ядра, коннектора и [OMWSE](https://github.com/Locked15/omwse/tree/develop) меняются независимо. Команда `cargo run --locked --features dev-cli -- contracts` показывает версию коннектора, встроенное ядро, требования к нему и поддерживаемый протокол расширителя. Она не читает профиль, не запускает OpenMW и не проверяет наличие OMWSE на компьютере.
 
 ## Ядро
 
@@ -15,7 +15,7 @@
 В обычном CI тест `tests/extension_contract.rs` запускает клиент с тестовым профилем. Для проверки конкретной сборки расширителя выполни из корня коннектора после загрузки зависимостей
 
 ```sh
-OMWSE_BIN=/absolute/path/to/omwse cargo test --offline --locked --test extension_contract -- --ignored
+OMWSE_BIN=/absolute/path/to/omwse cargo test --offline --locked --features dev-cli --test extension_contract -- --ignored
 ```
 
 Тест запускает оба процесса и проверяет ответ Аррилла и отказ на действие через временный журнал и файл ответов. Для проверки самого окна нужен игровой стенд.

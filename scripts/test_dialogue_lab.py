@@ -52,7 +52,7 @@ class DialogueLab(unittest.TestCase):
                 cmd[2].mkdir()
                 (cmd[2]/"zdorpgai_to_mod.txt").touch()
                 return subprocess.CompletedProcess(cmd, 0)
-            self.assertEqual(cmd, ["cargo", "build", "--locked"])
+            self.assertEqual(cmd, ["cargo", "build", "--locked", "--features", "dev-cli"])
             return subprocess.CompletedProcess(cmd, 0)
 
         def stub_spawn(cmd, **kwargs):
