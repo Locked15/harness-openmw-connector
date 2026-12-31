@@ -17,3 +17,4 @@ BuildInfo.g.cs
 *.mp3
 __pycache__/
 /docs/plans/temp/STATUS.md
+/docs/plans/temp/review-scenarios.md

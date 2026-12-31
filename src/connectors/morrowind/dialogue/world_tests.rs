@@ -137,6 +137,8 @@ fn bilingual_proposals_warn_about_ownership_and_harm() {
             true,
         ),
         (true, "I steal the axe", "take 7--1", true, false),
+        (true, "I take a cup", "take 8-0", false, false),
+        (true, "[I take an axe]", "take 7--1", true, false),
         (true, "[I slide the glass]", "move 8-0", false, false),
     ] {
         let mut io = Mailbox::new(en);
