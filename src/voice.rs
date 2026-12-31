@@ -389,10 +389,15 @@ impl Client {
                     self.resolve()
                 }
             }
-            (Some(Waiting::ActionCheck(id, intent)), "GetCharactersWhoHear")
+            (Some(Waiting::ActionCheck(id, Intent::Follow)), "HarnessSnapshot")
                 if Some(*id) == m.response_to =>
             {
-                self.dispatch_action(*id, *intent, snapshot(&m.data))
+                self.dispatch_action(*id, Intent::Follow, &m.data)
+            }
+            (Some(Waiting::ActionCheck(id, Intent::Stop)), "GetCharactersWhoHear")
+                if Some(*id) == m.response_to =>
+            {
+                self.dispatch_action(*id, Intent::Stop, &m.data)
             }
             (Some(Waiting::ActionResult(id, intent, epoch)), "HarnessActionResult")
                 if Some(*id) == m.response_to =>
@@ -585,7 +590,16 @@ pub fn run(args: &[String]) -> Result<()> {
                 || client.waiting.is_some() && Instant::now() >= client.deadline
             {
                 eprintln!("Turn timed out");
-                client.cancel()?;
+                if matches!(
+                    client.waiting,
+                    Some(Waiting::ActionCheck(_, Intent::Follow))
+                ) {
+                    // This is a refusal, never an action retry. Speech still
+                    // requires the normal final check for a present listener.
+                    client.refuse_follow("missing_facts")?;
+                } else {
+                    client.cancel()?;
+                }
             }
             if let Ok(line) = input.try_recv() {
                 if client.connected && client.player.is_some() {

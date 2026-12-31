@@ -2,6 +2,8 @@
 mod lines;
 mod locale;
 pub use locale::{npc_name, ui_text};
+mod draft;
+mod follow;
 mod route;
 mod social;
 mod world;
@@ -92,11 +94,13 @@ impl Kind {
     }
 }
 
+#[derive(Clone)]
 struct Action {
     kind: String,
     label: String,
 }
 
+#[derive(Clone)]
 struct Request {
     id: String,
     kind: Kind,
@@ -106,6 +110,9 @@ struct Request {
     context: String,
     actions: Vec<Action>,
     state: Option<social::Snapshot>,
+    flags: Option<[bool; 6]>,
+    profession: Option<String>,
+    destination: Option<String>,
     scene: Option<super::environment::Snapshot>,
 }
 
@@ -159,15 +166,30 @@ impl Request {
         let mut actions = Vec::new();
         let mut state = None;
         let mut scene = None;
+        let mut flags = None;
+        let mut profession = None;
+        let mut destination = None;
         // Reject the whole snapshot on a bad row. Filtering would shift action indices.
         for line in lines {
             let (kind, hex) = line.split_once(' ')?;
+            if kind == "destination.v1" && destination.is_none() {
+                destination = Some(decode(hex, 512)?);
+                continue;
+            }
             if kind == "scene.v1" && scene.is_none() {
                 let current = super::environment::Snapshot::parse(line).ok()?;
                 if current.id != id {
                     return None;
                 }
                 scene = Some(current);
+                continue;
+            }
+            if kind == "class.v1" && profession.is_none() && scene.is_some() {
+                profession = Some(decode(hex, 512)?);
+                continue;
+            }
+            if kind == "willing.v1" && flags.is_none() && scene.is_some() {
+                flags = Some(follow::parse(hex)?);
                 continue;
             }
             if kind == "social.v1" && state.is_none() {
@@ -219,6 +241,9 @@ impl Request {
             context,
             actions,
             state,
+            flags,
+            profession,
+            destination,
             scene,
         })
     }
@@ -304,6 +329,9 @@ struct Answer {
 
 impl Answer {
     fn local(job: &Job) -> Self {
+        if matches!(job.request.kind, Kind::Click | Kind::Preview) {
+            return draft::local(job);
+        }
         Self {
             text: lines::fallback(job),
             source: if job.request.kind == Kind::Rewrite {
@@ -340,7 +368,11 @@ impl Adapter {
         thread::spawn(move || {
             let mut budget = lines::Budget::new(limit);
             for job in jobs {
-                let text = lines::render(&provider, &job, &mut budget);
+                let text = if matches!(job.request.kind, Kind::Click | Kind::Preview) {
+                    draft::render(&job, &provider, &mut budget)
+                } else {
+                    lines::render(&provider, &job, &mut budget)
+                };
                 if results.send((job.request.id.clone(), text)).is_err() {
                     break;
                 }
@@ -374,6 +406,9 @@ impl Adapter {
                 respond(dir, id, None, "")?;
                 return Ok(());
             };
+            if follow::handle(dir, &request, self.english)? {
+                return Ok(());
+            }
             if self.world.receive(&mut request, dir, self.english)? {
                 return Ok(());
             }
@@ -513,3 +548,6 @@ mod tests;
 
 #[cfg(test)]
 mod world_tests;
+
+#[cfg(test)]
+mod skeptic_tests;

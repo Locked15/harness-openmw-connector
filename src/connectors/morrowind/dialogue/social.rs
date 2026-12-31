@@ -7,12 +7,12 @@ use crate::connectors::morrowind::{
 use crate::providers::Provider;
 use std::time::Instant;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Snapshot {
     pub actor: String,
-    player: Speaker,
-    disposition: i16,
-    resistance: i16,
+    pub(super) player: Speaker,
+    pub(super) disposition: i16,
+    pub(super) resistance: i16,
     faction: String,
     items: Vec<Item>,
 }
@@ -111,11 +111,11 @@ pub(super) fn intent(request: &Request) -> Option<Mode> {
         return None;
     }
     let words = locale::normalize(&request.query);
+    if super::route::quoted(&request.query) || locale::mentions(&words, "intent.negative") {
+        return None;
+    }
     if locale::mentions(&words, "social_intent.look") {
         return Some(Mode::Look);
-    }
-    if locale::mentions(&words, "intent.negative") {
-        return None;
     }
     for (name, approach) in [
         ("delegate", Approach::Delegate),
@@ -169,9 +169,17 @@ pub(super) fn line(job: &Job, provider: &Provider, budget: &mut Budget) -> Strin
             .score_argument(&job.request.query, timeout)
             .unwrap_or_default();
     }
-    // A request receives one roll. A duplicate snapshot cannot reroll.
+    // Seed once per client session. A new request ID, a translation or a
+    // paraphrase must not reroll a negotiation with the same counterpart.
     use std::hash::{BuildHasher, RandomState};
-    let roll = (RandomState::new().hash_one(&job.request.id) % 100 + 1) as u8;
+    static SESSION: std::sync::LazyLock<RandomState> = std::sync::LazyLock::new(RandomState::new);
+    let (actor, location) = job
+        .request
+        .scene
+        .as_ref()
+        .map(|s| (s.target.uid.as_str(), s.cell.as_str()))
+        .unwrap_or((&state.actor, ""));
+    let roll = (SESSION.hash_one((actor, location, approach as u8)) % 100 + 1) as u8;
     let scene = Encounter {
         actor: state.actor.clone(),
         scene: job.request.id.clone(),

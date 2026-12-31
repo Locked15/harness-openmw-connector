@@ -296,6 +296,17 @@ impl Client {
         self.complete_with_timeout(&body, timeout)
     }
 
+    pub(crate) fn player_draft(
+        &self,
+        system: &str,
+        data: Value,
+        timeout: Duration,
+    ) -> Result<String, Error> {
+        let body = serde_json::json!({"model":self.models.for_role(Role::PlayerCharacter),"stream":false,"max_tokens":96,
+            "messages":[{"role":"system","content":system},{"role":"user","content":data.to_string()}]});
+        self.complete_with_timeout(&body, timeout)
+    }
+
     fn complete_with_timeout(&self, body: &Value, timeout: Duration) -> Result<String, Error> {
         let request = self
             .post("/v1/chat/completions")

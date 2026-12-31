@@ -54,7 +54,14 @@ def main():
         try:
             wait_marker(log, "h1-", time.monotonic()+3)
             time.sleep(0.25)
-            for i, words in enumerate(("Fargoth, follow me!", "Fargoth, stop following me!"), 1):
+            # Even a friendly NPC must not obey a bare command.
+            client.stdin.write("Fargoth, follow me!\n")
+            client.stdin.flush()
+            wait_marker(log, "HarnessReceipt", time.monotonic()+5)
+            if list(results(log)) or "[FOLLOW_TEST] Follow " in log.read_text(encoding="utf-8", errors="replace"):
+                raise RuntimeError("Bare command started movement")
+            for i, words in enumerate(("Фаргот, тебя опять обкрадывают. Я хочу помочь, пойдём со мной!",
+                                       "Fargoth, stop following me!"), 1):
                 client.stdin.write(words + "\n")
                 client.stdin.flush()
                 deadline = time.monotonic()+6

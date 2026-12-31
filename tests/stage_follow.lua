@@ -13,7 +13,11 @@ local function update()
     if not player then return end
     for _,actor in ipairs(world.activeActors) do
         if types.NPC.objectIsInstance(actor) and actor.recordId=='fargoth' then
-            local dest = actor.position + util.vector3(420,0,20)
+            -- A friendly disposition is a fixture input, never a result of a command.
+            types.NPC.setBaseDisposition(actor,player,95)
+            local disposition = types.NPC.getDisposition(actor,player)
+            print(('[FOLLOW_SETUP] disposition=%d'):format(disposition))
+            local dest = actor.position + util.vector3(490,0,20)
             player:teleport(actor.cell,dest)
             ready = true
             print('[FOLLOW_FIXTURE] player placed before trial')

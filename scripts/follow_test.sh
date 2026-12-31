@@ -34,8 +34,15 @@ cp "$repo/tests/observe_follow.lua" "$repo/tests/stage_follow.lua" "$bench/scrip
 # A PLAYER timer runs even when a menu pauses the world.
 cat > "$bench/scripts/harness/quit.lua" <<'LUA'
 local core = require('openmw.core')
-local deadline
-return {engineHandlers={onFrame=function()
+local self = require('openmw.self')
+local types = require('openmw.types')
+local deadline, staged
+return {engineHandlers={onUpdate=function()
+    if not staged then
+        types.NPC.stats.skills.speechcraft(self).base = 55
+        staged = true
+    end
+end, onFrame=function()
     deadline = deadline or core.getRealTime() + 30
     if core.getRealTime() >= deadline then core.quit() end
 end}}
@@ -85,6 +92,8 @@ with Path(sys.argv[3]).open("x") as output:
         print(client.stdout, end="")
         if client.returncode:
             sys.exit("Follow client failed")
+        if not re.search(r"^action=Follow refused=no_request$", client.stdout, re.M):
+            sys.exit("Missing initial refusal")
         if re.findall(r"^action=(\w+) confirmed=(\w+)$", client.stdout, re.M) != [
             ("Follow", "true"), ("Stop", "true")
         ]:
@@ -103,6 +112,8 @@ if len(records) != 2 or records[0]["data"]["sessionId"] != records[1]["data"]["s
 
 # Corroborate both receipts with a different NPC script reading the actual AI.
 text = log.read_text(encoding="utf-8", errors="replace")
+if not re.search(r"\[FOLLOW_SETUP\] disposition=(?:[89][0-9]|100)\b", text):
+    sys.exit("The favorable disposition fixture was not established")
 samples = re.findall(r"\[FOLLOW_TEST\] (\w+) moved=([0-9.]+)", text)
 modes = []
 peak = 0.0

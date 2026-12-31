@@ -38,6 +38,16 @@ pub struct Speaker {
     pub appearance: i16,
 }
 
+impl Speaker {
+    /// Common social contest before any situation-specific modifiers.
+    pub(super) fn opposed_score(self, disposition: i16, resistance: i16) -> i16 {
+        let stat = |v: i16| v.clamp(0, 100);
+        let skill = (3 * stat(self.speech) + stat(self.personality) + stat(self.intelligence)) / 5;
+        skill + (stat(disposition) - 50) / 2 - (stat(resistance) - 50) / 2
+            + self.reputation.clamp(-50, 50) / 5
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Encounter {
     pub actor: String,
@@ -104,16 +114,10 @@ impl Encounter {
 
     // Connector balance only. An argument never alters a game fact or overrides a refusal.
     fn threshold(&self, speaker: Speaker) -> u8 {
-        let stat = |v: i16| i32::from(v.clamp(0, 100));
-        let base =
-            (stat(speaker.speech) * 3 + stat(speaker.personality) + stat(speaker.intelligence)) / 5;
-        let relation = (stat(self.disposition) - 50) / 2 + i32::from(self.trust.clamp(-20, 20));
-        let challenge = (stat(self.resistance) - 50) / 2 + if self.suspicious { 15 } else { 0 };
-        let appearance = i32::from(speaker.appearance.clamp(-20, 20));
-        (base + relation - challenge
-            + appearance
-            + i32::from(speaker.reputation.clamp(-50, 50)) / 5
-            + i32::from(self.argument.clamp(-5, 5)))
+        (speaker.opposed_score(self.disposition, self.resistance) + self.trust.clamp(-20, 20)
+            - if self.suspicious { 15 } else { 0 }
+            + speaker.appearance.clamp(-20, 20)
+            + self.argument.clamp(-5, 5))
         .clamp(1, 99) as u8
     }
 

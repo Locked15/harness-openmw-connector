@@ -4,7 +4,7 @@ local interfaces = require('openmw.interfaces')
 local self = require('openmw.self')
 local types = require('openmw.types')
 
-local job
+local job, consultation
 local lastSession, lastId
 local function distance(a, b)
     return math.sqrt((a.x-b.x)^2 + (a.y-b.y)^2 + (a.z-b.z)^2) / 70
@@ -91,6 +91,21 @@ local function following(state)
     return true
 end
 
+local function consult(data)
+    if type(data.sessionId) ~= 'string' or data.sessionId:sub(1,3) ~= 'h1-'
+        or core.getRealTime() >= data.validUntil then return end
+    consultation = nil
+    local ok, available = pcall(safe, data.player)
+    local busy
+    if ok then
+        busy = job ~= nil or not available
+        if not busy then consultation = data end
+    end
+    core.sendGlobalEvent('HarnessAvailability', {
+        npc = self.object, sessionId = data.sessionId, snapshotId = data.snapshotId, busy = busy,
+    })
+end
+
 local function move(data)
     local now = core.getRealTime()
     if type(data.sessionId) ~= 'string' or data.sessionId:sub(1,3) ~= 'h1-'
@@ -109,6 +124,15 @@ local function move(data)
         job = nil
     elseif job or data.owner ~= data.id then
         return report(data, 'busy')
+    else
+        local view = consultation
+        consultation = nil
+        if not view or view.player ~= data.player or view.sessionId ~= data.sessionId
+            or view.snapshotId ~= data.snapshotId or now >= view.validUntil
+            or (data.reason ~= 'favor' and data.reason ~= 'brief_help'
+                and data.reason ~= 'known_theft' and data.reason ~= 'inspect') then
+            return report(data, 'no_agreement')
+        end
     end
     if not safe(data.player) then return report(data, 'unsafe') end
     local mode = activeMode()
@@ -169,6 +193,7 @@ end
 
 return {
     eventHandlers = {
+        HarnessConsult = consult,
         HarnessMove = move,
         HarnessEndFollow = function(data)
             if job and data.sessionId == job.sessionId and data.owner == job.owner then retire('cancelled') end
@@ -176,9 +201,9 @@ return {
     },
     engineHandlers = {
         onUpdate = update,
-        onInactive = function() retire('inactive') end,
+        onInactive = function() consultation = nil retire('inactive') end,
         -- Never transfer ownership across loads. A saved package has its
         -- own finite game-time duration, independent of this script.
-        onLoad = function() job, lastSession, lastId = nil, nil, nil end,
+        onLoad = function() job, consultation, lastSession, lastId = nil, nil, nil, nil end,
     },
 }

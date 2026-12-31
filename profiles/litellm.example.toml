@@ -6,6 +6,7 @@ key_file = "~/.config/project-harness/keys/local"
 
 [models]
 chat = "dialogue"
+player_character = "player-dialogue"
 game_master = "argument-review"
 director = "initiative"
 target = "router"

@@ -57,6 +57,7 @@ struct Gateway {
 #[serde(deny_unknown_fields)]
 pub struct Models {
     pub chat: String,
+    pub player_character: Option<String>,
     pub game_master: Option<String>,
     pub director: Option<String>,
     pub target: String,
@@ -70,6 +71,7 @@ pub struct Models {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Role {
     Character,
+    PlayerCharacter,
     GameMaster,
     Director,
 }
@@ -78,6 +80,7 @@ impl Models {
     pub fn for_role(&self, role: Role) -> &str {
         match role {
             Role::Character => &self.chat,
+            Role::PlayerCharacter => self.player_character.as_deref().unwrap_or(&self.chat),
             Role::GameMaster => self.game_master.as_deref().unwrap_or(&self.chat),
             Role::Director => self.director.as_deref().unwrap_or(&self.chat),
         }
@@ -92,6 +95,7 @@ impl Profile {
         for id in [&m.chat, &m.target, &m.summary, &m.stt, &m.tts, &m.voice]
             .into_iter()
             .chain(&m.embed)
+            .chain(&m.player_character)
             .chain(&m.game_master)
             .chain(&m.director)
         {
@@ -717,7 +721,12 @@ mod tests {
     #[test]
     fn roles_are_independent_and_backwards_compatible() {
         let legacy = Profile::parse(OFFLINE).unwrap().models;
-        for role in [Role::Character, Role::GameMaster, Role::Director] {
+        for role in [
+            Role::Character,
+            Role::PlayerCharacter,
+            Role::GameMaster,
+            Role::Director,
+        ] {
             assert_eq!(legacy.for_role(role), legacy.chat);
         }
         let only_director =
@@ -731,6 +740,7 @@ mod tests {
         );
         let models = Profile::parse(LIVE).unwrap().models;
         assert_eq!(models.for_role(Role::Character), "dialogue");
+        assert_eq!(models.for_role(Role::PlayerCharacter), "player-dialogue");
         assert_eq!(
             Advisory::Argument("example").payload(&models)["model"],
             "argument-review"
@@ -739,7 +749,7 @@ mod tests {
             Advisory::Initiative(vec!["example"]).payload(&models)["model"],
             "initiative"
         );
-        for key in ["game_master", "director"] {
+        for key in ["player_character", "game_master", "director"] {
             for value in ["", "two words", "https://other.invalid", "a\nb"] {
                 let invalid = format!("{OFFLINE}\n{key} = {value:?}");
                 assert!(matches!(

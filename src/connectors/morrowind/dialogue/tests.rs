@@ -138,14 +138,25 @@ fn quest_choices_never_guess() {
 #[test]
 fn preview_click_and_rewrite_never_select() {
     let provider = mock();
-    let mut answers = Vec::new();
-    for kind in ["preview", "click", "rewrite"] {
-        let job = Job::new(request(kind, "Travel", &[("travel", "Travel")]), true);
+    let options = [("travel", "Travel")];
+    let mut budget = lines::Budget::new(None);
+    for (kind, key) in [("preview", "draft.travel"), ("click", "draft.travel_alt")] {
+        let job = Job::new(request(kind, "Travel", &options), true);
         assert!(job.index.is_none());
-        answers.push(lines::render(&provider, &job, &mut lines::Budget::new(None)).text);
+        let draft = draft::render(&job, &provider, &mut budget);
+        assert_eq!(draft.text, locale::text(true, key));
+        assert_eq!(
+            route::select(&request("ask", &draft.text, &options)),
+            Some(0)
+        );
     }
-    assert_ne!(answers[0], answers[1]);
-    assert!(answers[2].is_empty());
+    let rewrite = Job::new(request("rewrite", "Travel", &options), true);
+    assert!(rewrite.index.is_none());
+    assert!(
+        lines::render(&provider, &rewrite, &mut budget)
+            .text
+            .is_empty()
+    );
 }
 
 #[test]
@@ -200,7 +211,8 @@ fn latest_click_wins_and_replayed_id_is_ignored() {
     let lines = response.lines().collect::<Vec<_>>();
     assert_eq!(lines.len(), 3);
     assert_eq!(lines[1], "-1");
-    assert!(decode(lines[2], 512).unwrap().contains("Путешествие"));
+    let draft = decode(lines[2], 512).unwrap();
+    assert_eq!(draft, locale::text(false, "draft.travel_alt"));
     send("1", "ask");
     for _ in 0..5 {
         adapter.poll(dir.path()).unwrap();
@@ -210,7 +222,11 @@ fn latest_click_wins_and_replayed_id_is_ignored() {
         snapshot(&dir.path().join("response.txt")).unwrap(),
         response
     );
-    send("3", "ask");
+    publish(
+        &source,
+        sample("3", "ask", &draft, &[("travel", "Travel")]).as_bytes(),
+    )
+    .unwrap();
     assert!(wait_for_response(&mut adapter, dir.path(), "3").starts_with("3\n0\n"));
 }
 

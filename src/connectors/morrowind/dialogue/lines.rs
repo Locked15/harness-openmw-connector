@@ -60,12 +60,14 @@ fn invitation(job: &Job, text: &str) -> bool {
     true
 }
 
-fn valid(job: &Job, text: &str) -> bool {
+pub(super) fn valid(job: &Job, text: &str) -> bool {
     if !plain(text) || text.chars().count() > 500 {
         return false;
     }
     let lower = text.to_lowercase().replace('’', "'");
-    if locale::terms("guard.blocked").any(|s| lower.contains(s)) {
+    if locale::terms("guard.blocked").any(|s| lower.contains(s))
+        || locale::mentions(&locale::normalize(text), "skeptic.claim")
+    {
         return false;
     }
     if matches!(job.request.kind, Kind::Preview | Kind::Click) || service(job).is_some() {

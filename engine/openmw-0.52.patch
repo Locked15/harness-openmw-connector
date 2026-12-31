@@ -1,11 +1,65 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -154,5 +154,12 @@
+ option(OSG_STATIC "Link static build of OpenSceneGraph into the binaries" ${_osg_static_default})
+ 
+-option(OPENMW_USE_SYSTEM_MYGUI "Use system provided mygui library" ON)
++# Harness, 2026-12-31: the 0.52 MSVC package ships MyGUI 3.4.
++# Newer OpenMW requires 3.5.4 and provides a verified FetchContent source.
++set(_harness_system_mygui ON)
++if(MSVC AND (OPENMW_VERSION_MAJOR GREATER 0 OR OPENMW_VERSION_MINOR GREATER 52))
++    set(_harness_system_mygui OFF)
++endif()
++option(OPENMW_USE_SYSTEM_MYGUI "Use system provided mygui library" ${_harness_system_mygui})
++unset(_harness_system_mygui)
+ if(OPENMW_USE_SYSTEM_MYGUI)
+     set(_mygui_static_default OFF)
+diff --git a/apps/openmw/mwclass/npc.cpp b/apps/openmw/mwclass/npc.cpp
+--- a/apps/openmw/mwclass/npc.cpp
++++ b/apps/openmw/mwclass/npc.cpp
+@@ -65,4 +65,10 @@
+ 
+ #include "nameorid.hpp"
++
++namespace MWGui::HarnessWorld
++{
++    void applied(const MWWorld::Ptr&, const MWWorld::Ptr&, const ESM::RefId&,
++        MWMechanics::DamageSourceType, bool, float, float, bool);
++}
+ 
+ namespace
+@@ -681,4 +687,10 @@
+         MWMechanics::CreatureStats& stats = getCreatureStats(ptr);
+         bool wasDead = stats.isDead();
++        const float initialHealth = stats.getHealth().getCurrent();
++        const auto reportHarnessHit = [&]() {
++            if (!wasDead)
++                MWGui::HarnessWorld::applied(ptr, attacker, object, sourceType, successful,
++                    initialHealth, stats.getHealth().getCurrent(), stats.isDead());
++        };
+ 
+         bool setOnPcHitMe = true;
+@@ -725,4 +737,5 @@
+         {
+             // Missed
++            reportHarnessHit();
+             return;
+         }
+@@ -769,4 +782,5 @@
+         }
+ 
++        reportHarnessHit();
+         if (!wasDead && getCreatureStats(ptr).isDead())
+         {
 diff --git a/apps/openmw/mwgui/dialogue.cpp b/apps/openmw/mwgui/dialogue.cpp
-index 7f2ec6e..14cd015 100644
 --- a/apps/openmw/mwgui/dialogue.cpp
 +++ b/apps/openmw/mwgui/dialogue.cpp
-@@ -1,4 +1,14 @@
+@@ -1,3 +1,14 @@
  #include "dialogue.hpp"
- 
++
 +#include <MyGUI_InputManager.h>
++#include <components/esm/util.hpp>
 +#include <components/esm3/loadarmo.hpp>
 +#include <components/esm3/loadweap.hpp>
 +#include "../mwworld/inventorystore.hpp"
@@ -14,48 +68,35 @@ index 7f2ec6e..14cd015 100644
 +#include <filesystem>
 +#include <fstream>
 +#include <utility>
-+
+ 
  #include <MyGUI_Button.h>
- #include <MyGUI_LanguageManager.h>
-@@ -343,4 +353,5 @@ namespace MWGui
+@@ -343,4 +354,5 @@
          getWidget(mScrollBar, "VScroll");
  
 +        initChat();
          mScrollBar->eventScrollChangePosition += MyGUI::newDelegate(this, &DialogueWindow::onScrollbarMoved);
          mHistory->eventMouseWheel += MyGUI::newDelegate(this, &DialogueWindow::onMouseWheel);
-@@ -429,4 +440,19 @@ namespace MWGui
+@@ -429,4 +441,6 @@
          const std::string& sRepair = gmst.find("sRepair")->mValue.getString();
  
-+        if (mChat && (topic == mLabels[7] || topic == mLabels[8]))
-+        {
-+            request("ask", topic);
-+            addMessageBox("> " + topic);
-+            return;
-+        }
 +        if (mChat && !mDispatch)
-+        {
-+            for (const auto& [kind, label, index] : options())
-+                if (label == topic && kind != "topic")
-+                {
-+                    request("click", topic);
-+                    return;
-+                }
-+        }
++            return suggest(topic);
          if (topic != sPersuasion && topic != sCompanionShare && topic != sBarter && topic != sSpells && topic != sTravel
              && topic != sSpellMakingMenuTitle && topic != sEnchanting && topic != sServiceTrainingTitle
-@@ -434,5 +460,5 @@ namespace MWGui
+@@ -434,5 +448,5 @@
          {
              onTopicActivated(topic);
 -            if (mGoodbyeButton->getEnabled())
 +            if (!mChat && mGoodbyeButton->getEnabled())
                  MWBase::Environment::get().getWindowManager()->setKeyFocusWidget(mGoodbyeButton);
          }
-@@ -489,4 +515,13 @@ namespace MWGui
+@@ -489,4 +503,14 @@
          }
  
 +        resetProposal();
 +        mPending.clear();
 +        mHover.clear();
++        mDraft.clear();
 +        mPreviews.clear();
 +        if (mChat)
 +        {
@@ -64,7 +105,7 @@ index 7f2ec6e..14cd015 100644
 +        }
          mPtr = actor;
          mGoodbye = false;
-@@ -506,4 +541,7 @@ namespace MWGui
+@@ -506,4 +530,7 @@
          MWBase::Environment::get().getWindowManager()->setKeyFocusWidget(mGoodbyeButton);
  
 +        if (mChat && !Settings::gui().mControllerMenus)
@@ -72,21 +113,21 @@ index 7f2ec6e..14cd015 100644
 +
          setTitle(mPtr.getClass().getName(mPtr));
  
-@@ -521,4 +559,6 @@ namespace MWGui
+@@ -521,4 +548,6 @@
          updateDisposition();
          restock();
 +        if (mChat && mPtr.getClass().isNpc() && !mGoodbye)
 +            request("look", mLabels[8]);
      }
  
-@@ -551,4 +591,6 @@ namespace MWGui
+@@ -551,4 +580,6 @@
              return;
          // Reset history
 +        mPending.clear();
 +        mVariants.clear();
          mHistoryContents.clear();
      }
-@@ -620,4 +662,10 @@ namespace MWGui
+@@ -620,4 +651,10 @@
              mTopicsList->addItem(gmst.find("sCompanionShare")->mValue.getString());
  
 +        if (mChat && mPtr.getClass().isNpc())
@@ -97,10 +138,12 @@ index 7f2ec6e..14cd015 100644
 +        }
          if (mTopicsList->getItemCount() > 0)
              mTopicsList->addSeparator();
-@@ -748,6 +796,9 @@ namespace MWGui
+@@ -748,6 +785,11 @@
              return;
  
 -        MWBase::Environment::get().getDialogueManager()->keywordSelected(topicId, mCallback.get());
++        if (mChat && !mDispatch)
++            return suggest(topicId);
 +        const std::string label = topicId;
 +        const size_t previous = mHistoryContents.size();
 +        MWBase::Environment::get().getDialogueManager()->keywordSelected(label, mCallback.get());
@@ -108,7 +151,7 @@ index 7f2ec6e..14cd015 100644
 +        afterTopic(label, previous);
      }
  
-@@ -759,6 +810,12 @@ namespace MWGui
+@@ -759,6 +801,14 @@
              return;
          }
 +        const size_t previous = mHistoryContents.size();
@@ -116,24 +159,25 @@ index 7f2ec6e..14cd015 100644
 +        for (const auto& choice : mChoices)
 +            if (choice.second == id)
 +                label = choice.first;
++        if (mChat && !mDispatch)
++            return suggest(label);
          MWBase::Environment::get().getDialogueManager()->questionAnswered(id, mCallback.get());
          updateTopics();
 +        afterTopic(label, previous);
      }
  
-@@ -836,6 +893,10 @@ namespace MWGui
+@@ -836,5 +886,9 @@
              || mGoodbye != MWBase::Environment::get().getDialogueManager()->isGoodbye())
              updateHistory();
+-    }
 +        if (mChat && MWBase::Environment::get().getWindowManager()->getMode() == GM_Dialogue)
 +            pollChat();
-     }
- 
-+#include "harnessdialogue.inc"
++    }
 +
++#include "harnessdialogue.inc"
+ 
      void DialogueWindow::updateTopicFormat()
-     {
 diff --git a/apps/openmw/mwgui/dialogue.hpp b/apps/openmw/mwgui/dialogue.hpp
-index beeb87b..ebba220 100644
 --- a/apps/openmw/mwgui/dialogue.hpp
 +++ b/apps/openmw/mwgui/dialogue.hpp
 @@ -3,4 +3,7 @@
@@ -144,13 +188,13 @@ index beeb87b..ebba220 100644
 +#include <MyGUI_EditBox.h>
  
  #include "referenceinterface.hpp"
-@@ -140,4 +143,5 @@ namespace MWGui
+@@ -140,4 +143,5 @@
      public:
          DialogueWindow();
 +        void pollFeedback();
  
          void onTradeComplete();
-@@ -226,4 +230,37 @@ namespace MWGui
+@@ -226,4 +230,42 @@
  
          void updateTopicFormat();
 +
@@ -169,6 +213,11 @@ index beeb87b..ebba220 100644
 +        void approve(MyGUI::Widget*);
 +        void reject(MyGUI::Widget*);
 +        void resetProposal();
++        std::string mDraft;
++        bool mWriting = false;
++        void edited(MyGUI::EditBox*);
++        void suggest(const std::string& label);
++        void insertDraft(const std::string& text);
 +        bool mRewrite = false;
 +        bool mDispatch = false;
 +        std::string mPending, mKind, mHover, mQuery;
@@ -188,141 +237,11 @@ index beeb87b..ebba220 100644
 +        void finishChat(int index, const std::string& text);
      };
  }
-diff --git a/apps/openmw/mwgui/travelwindow.cpp b/apps/openmw/mwgui/travelwindow.cpp
-index c97d392..e093bce 100644
---- a/apps/openmw/mwgui/travelwindow.cpp
-+++ b/apps/openmw/mwgui/travelwindow.cpp
-@@ -173,4 +173,30 @@ namespace MWGui
-     }
- 
-+    // Project Harness, 2026-12-31. Only the separate acceptance executable drives input.
-+    void TravelWindow::onFrame(float dt)
-+    {
-+        WindowBase::onFrame(dt);
-+#ifdef HARNESS_TRAVEL_TEST
-+        static int frames = 0;
-+        static bool selected = false;
-+        if (selected || mPtr.isEmpty() || mPtr.getCellRef().getRefId() != ESM::RefId::stringRefId("darvame hleran")
-+            || MWBase::Environment::get().getWindowManager()->getMode() != GM_Travel)
-+            return;
-+        if (++frames < 45)
-+            return;
-+        for (auto* button : mDestinationButtons)
-+        {
-+            if (button->getEnabled() && button->getUserString("Destination") == "Balmora")
-+            {
-+                selected = true;
-+                Log(Debug::Info) << "[HARNESS_TRAVEL] destination=Balmora";
-+                Log(Debug::Info) << "[HARNESS_TRAVEL] price=" << button->getUserString("price");
-+                onTravelButtonClick(button);
-+                return;
-+            }
-+        }
-+#endif
-+    }
-+
-     void TravelWindow::onTravelButtonClick(MyGUI::Widget* sender)
-     {
-diff --git a/apps/openmw/mwgui/travelwindow.hpp b/apps/openmw/mwgui/travelwindow.hpp
-index f917b25..67c5f51 100644
---- a/apps/openmw/mwgui/travelwindow.hpp
-+++ b/apps/openmw/mwgui/travelwindow.hpp
-@@ -17,4 +17,5 @@ namespace MWGui
-     public:
-         TravelWindow();
-+        void onFrame(float dt) override;
- 
-         void setPtr(const MWWorld::Ptr& actor) override;
-diff --git a/apps/openmw/mwgui/windowmanagerimp.cpp b/apps/openmw/mwgui/windowmanagerimp.cpp
-index 5c90de5..c918a96 100644
---- a/apps/openmw/mwgui/windowmanagerimp.cpp
-+++ b/apps/openmw/mwgui/windowmanagerimp.cpp
-@@ -1000,4 +1000,6 @@ namespace MWGui
-             = MWBase::Environment::get().getStateManager()->getState() != MWBase::StateManager::State_NoGame;
- 
-+        if (gameRunning && mDialogueWindow)
-+            mDialogueWindow->pollFeedback();
-         if (gameRunning)
-             updateMap();
-diff --git a/apps/openmw/mwworld/worldimp.cpp b/apps/openmw/mwworld/worldimp.cpp
---- a/apps/openmw/mwworld/worldimp.cpp
-+++ b/apps/openmw/mwworld/worldimp.cpp
-@@ -105,6 +105,8 @@
- 
- #include "contentloader.hpp"
- #include "esmloader.hpp"
-+
-+#include "../mwgui/harnessworld.inc"
- 
- namespace MWWorld
- {
-@@ -353,6 +355,7 @@
- 
-     void World::clear()
-     {
-+        MWGui::HarnessWorld::clear();
-         mWeatherManager->clear();
-         mRendering->clear();
-         mProjectileManager->clear();
-@@ -1552,6 +1555,8 @@
- 
-     void World::update(float duration, bool paused)
-     {
-+        if (!paused)
-+            MWGui::HarnessWorld::tick(duration);
-         if (mGoToJail && !paused)
-             goToJail();
- 
-diff --git a/apps/openmw/mwclass/npc.cpp b/apps/openmw/mwclass/npc.cpp
---- a/apps/openmw/mwclass/npc.cpp
-+++ b/apps/openmw/mwclass/npc.cpp
-@@ -65,6 +65,12 @@
- #include "../mwgui/tooltips.hpp"
- 
- #include "nameorid.hpp"
-+
-+namespace MWGui::HarnessWorld
-+{
-+    void applied(const MWWorld::Ptr&, const MWWorld::Ptr&, const ESM::RefId&,
-+        MWMechanics::DamageSourceType, bool, float, float, bool);
-+}
- 
- namespace
- {
-@@ -713,6 +719,12 @@
-     {
-         MWMechanics::CreatureStats& stats = getCreatureStats(ptr);
-         bool wasDead = stats.isDead();
-+        const float initialHealth = stats.getHealth().getCurrent();
-+        const auto reportHarnessHit = [&]() {
-+            if (!wasDead)
-+                MWGui::HarnessWorld::applied(ptr, attacker, object, sourceType, successful,
-+                    initialHealth, stats.getHealth().getCurrent(), stats.isDead());
-+        };
- 
-         bool setOnPcHitMe = true;
- 
-@@ -757,6 +769,7 @@
-         if (!successful)
-         {
-             // Missed
-+            reportHarnessHit();
-             return;
-         }
- 
-@@ -828,6 +841,7 @@
-                 MWBase::Environment::get().getWindowManager()->activateHitOverlay();
-         }
- 
-+        reportHarnessHit();
-         if (!wasDead && getCreatureStats(ptr).isDead())
-         {
-             // NPC was killed
 diff --git a/apps/openmw/mwgui/harnessworld.inc b/apps/openmw/mwgui/harnessworld.inc
 new file mode 100644
 --- /dev/null
 +++ b/apps/openmw/mwgui/harnessworld.inc
-@@ -0,0 +1,562 @@
+@@ -0,0 +1,721 @@
 +// Project Harness, 2026-12-31. GPL-3.0-only.
 +// Included once at global scope in worldimp.cpp. All changes run on the game thread.
 +#include <algorithm>
@@ -345,6 +264,9 @@ new file mode 100644
 +#include "../mwworld/actiontake.hpp"
 +#include "../mwworld/worldmodel.hpp"
 +#include "../mwgui/mode.hpp"
++#include "../mwmechanics/aifollow.hpp"
++#include "../mwmechanics/aisequence.hpp"
++#include "../mwbase/journal.hpp"
 +
 +namespace MWGui::HarnessWorld
 +{
@@ -567,18 +489,172 @@ new file mode 100644
 +            }
 +        }
 +
++        // Scene-local observations expire. Mere words never populate these fields.
++        struct Incident
++        {
++            Clock::time_point danger{}, noise{}, distrust{};
++        };
++        std::map<std::string, Incident> incidents;
++
 +        void finish(std::string_view error = {})
 +        {
 +            auto op = std::move(*current);
 +            current.reset();
 +            const auto status = !error.empty() ? "denied" : op.verb == "take" ? "taken"
 +                : op.verb == "move" ? "moved" : op.hit ? "hit" : "miss";
++            if (error.empty())
++            {
++                const auto until = Clock::now() + std::chrono::seconds(60);
++                for (const auto& [key, w] : op.witnesses)
++                {
++                    auto& memory = incidents[key];
++                    if (w.impact && op.hit)
++                        memory.danger = until;
++                    if (w.heard)
++                        memory.noise = until;
++                    if (w.seen && op.theft)
++                        memory.distrust = until;
++                }
++            }
 +            publish(op, status, error);
 +        }
 +    }
 +
++    namespace
++    {
++        struct Escort
++        {
++            ESM::RefNum actor;
++            int index;
++            std::string location;
++            float seconds;
++        };
++        std::optional<Escort> escort;
++
++        bool owned(const MWMechanics::AiPackage& p)
++        {
++            return escort && p.getTypeId() == MWMechanics::AiPackageTypeId::Follow
++                && static_cast<const MWMechanics::AiFollow&>(p).getFollowIndex() == escort->index;
++        }
++
++        bool release(const Ptr& npc)
++        {
++            if (!escort || npc.isEmpty() || npc.getCellRef().getRefNum() != escort->actor)
++                return false;
++            auto& seq = npc.getClass().getCreatureStats(npc).getAiSequence();
++            auto match = [](const auto& entry) { return owned(*entry); };
++            const bool found = std::any_of(seq.begin(), seq.end(), match);
++            seq.erasePackageIf([](const auto& entry) { return owned(*entry); });
++            const bool removed = std::none_of(seq.begin(), seq.end(), match);
++            escort.reset();
++            return found && removed;
++        }
++
++        void maintainEscort(float dt)
++        {
++            if (!escort)
++                return;
++            const auto actor = MWBase::Environment::get().getWorldModel()->getPtr(escort->actor);
++            const auto player = MWMechanics::getPlayer();
++            escort->seconds -= dt;
++            if (actor.isEmpty())
++                escort.reset();
++            else if (std::none_of(actor.getClass().getCreatureStats(actor).getAiSequence().begin(),
++                         actor.getClass().getCreatureStats(actor).getAiSequence().end(),
++                         [](const auto& p) { return owned(*p); }))
++                escort.reset();
++            else if (!awake(actor) || !awake(player) || actor.getCell() != player.getCell()
++                || cell(actor) != escort->location || escort->seconds <= 0.f
++                || actor.getClass().getCreatureStats(actor).getAiSequence().isInCombat()
++                || player.getClass().getCreatureStats(player).getAiSequence().isInCombat())
++                release(actor);
++        }
++
++        bool onDuty(const Ptr& npc)
++        {
++            const auto* base = npc.get<ESM::NPC>()->mBase;
++            static constexpr const char* posts[] = { "guard", "ordinator", "merchant", "trader", "smith",
++                "publican", "caravaner", "gondolier", "shipmaster", "apothecary", "drillmaster", "guild guide", "master-at-arms" };
++            for (const char* post : posts)
++                if (base->mClass == ESM::RefId::stringRefId(post))
++                    return true;
++            return npc.getClass().getServices(npc) != 0 || !base->getTransport().empty();
++        }
++
++        bool helped(const Ptr& npc)
++        {
++            return npc.getCellRef().getRefId() == ESM::RefId::stringRefId("fargoth")
++                && MWBase::Environment::get().getJournal()->getJournalIndex(ESM::RefId::stringRefId("ms_fargothring")) == 100;
++        }
++
++        bool busy(const Ptr& npc, const Ptr& player)
++        {
++            const auto& ai = npc.getClass().getCreatureStats(npc).getAiSequence();
++            return escort || incidents[uid(npc)].distrust > Clock::now() || !validPair(player, npc) || !npc.getClass().isMobile(npc)
++                || player.getClass().getCreatureStats(player).getAiSequence().isInCombat()
++                || npc.getClass().getNpcStats(npc).getDrawState() != MWMechanics::DrawState::Nothing
++                || player.getClass().getNpcStats(player).getDrawState() != MWMechanics::DrawState::Nothing
++                || std::any_of(ai.begin(), ai.end(), [](const auto& p) {
++                    return p->getTypeId() != MWMechanics::AiPackageTypeId::Wander;
++                });
++        }
++    }
++
++    std::string willingness(const Ptr& npc)
++    {
++        const auto player = MWMechanics::getPlayer();
++        return std::to_string(busy(npc, player)) + " " + std::to_string(onDuty(npc)) + " "
++            + std::to_string(helped(npc)) + " "
++            + std::to_string(npc.getCellRef().getRefId() == ESM::RefId::stringRefId("fargoth")) + " "
++            + std::to_string(incidents[uid(npc)].danger > Clock::now()) + " "
++            + std::to_string(incidents[uid(npc)].noise > Clock::now());
++    }
++
++    bool accompany(const std::string& id, const std::string& reason, const Ptr& npc)
++    {
++        if (id.empty() || id != offered.id || !awake(npc) || uid(npc) != offered.actor
++            || Clock::now() >= offered.expires || cell(npc) != offered.location)
++            return false;
++        offered = {};
++        if (reason == "stop")
++            return release(npc);
++        const auto player = MWMechanics::getPlayer();
++        if (busy(npc, player) || onDuty(npc))
++            return false;
++        const bool favor = reason == "favor" && helped(npc);
++        const bool inspect = reason == "inspect";
++        const bool known = (reason == "known_theft" && npc.getCellRef().getRefId() == ESM::RefId::stringRefId("fargoth"))
++            || (reason == "known_danger" && incidents[uid(npc)].danger > Clock::now())
++            || (reason == "known_problem" && incidents[uid(npc)].noise > Clock::now());
++        if (!favor && !known && !inspect && reason != "brief_help")
++            return false;
++        const auto& stats = player.getClass().getNpcStats(player);
++        const auto& other = npc.getClass().getNpcStats(npc);
++        const auto stat = [](float x) { return std::clamp(static_cast<int>(x), 0, 100); };
++        const int disposition = MWBase::Environment::get().getMechanicsManager()->getDerivedDisposition(npc);
++        const int score = (3 * stat(stats.getSkill(ESM::Skill::Speechcraft).getModified())
++                + stat(stats.getAttribute(ESM::Attribute::Personality).getModified())
++                + stat(stats.getAttribute(ESM::Attribute::Intelligence).getModified())) / 5
++            + (disposition - 50) / 2 - (stat(other.getSkill(ESM::Skill::Speechcraft).getModified()) - 50) / 2
++            + std::clamp(stats.getReputation(), -50, 50) / 5;
++        const int minimumDisposition = favor || known ? 40 : inspect ? 60 : 80;
++        const int minimumScore = known ? 25 : favor ? 35 : inspect ? 40 : 45;
++        if (disposition < minimumDisposition || score < minimumScore)
++            return false;
++        auto& ai = npc.getClass().getCreatureStats(npc).getAiSequence();
++        const MWMechanics::AiFollow follow(player.getCellRef().getRefNum(), "", 1.f, 0.f, 0.f, 0.f, false);
++        ai.stack(follow, npc, false);
++        escort = Escort{npc.getCellRef().getRefNum(), follow.getFollowIndex(), cell(npc), 30.f};
++        if (ai.begin() != ai.end() && owned(ai.getActivePackage()) && ai.getActivePackage().getTarget() == player)
++            return true;
++        release(npc);
++        return false;
++    }
++
 +    void clear()
 +    {
++        escort.reset();
++        incidents.clear();
 +        offered = {};
 +        current.reset();
 +    }
@@ -804,6 +880,8 @@ new file mode 100644
 +
 +    void tick(float dt)
 +    {
++        if (escort && dt > 0.f)
++            maintainEscort(dt);
 +        if (!current || dt <= 0.f)
 +            return;
 +        try
@@ -885,21 +963,92 @@ new file mode 100644
 +        return false;
 +    }
 +}
-diff --git a/CMakeLists.txt b/CMakeLists.txt
---- a/CMakeLists.txt
-+++ b/CMakeLists.txt
-@@ -154,6 +154,13 @@
- option(OSG_STATIC "Link static build of OpenSceneGraph into the binaries" ${_osg_static_default})
+diff --git a/apps/openmw/mwgui/travelwindow.cpp b/apps/openmw/mwgui/travelwindow.cpp
+--- a/apps/openmw/mwgui/travelwindow.cpp
++++ b/apps/openmw/mwgui/travelwindow.cpp
+@@ -173,4 +173,30 @@
+     }
  
--option(OPENMW_USE_SYSTEM_MYGUI "Use system provided mygui library" ON)
-+# Harness, 2026-12-31: the 0.52 MSVC package ships MyGUI 3.4.
-+# Newer OpenMW requires 3.5.4 and provides a verified FetchContent source.
-+set(_harness_system_mygui ON)
-+if(MSVC AND (OPENMW_VERSION_MAJOR GREATER 0 OR OPENMW_VERSION_MINOR GREATER 52))
-+    set(_harness_system_mygui OFF)
-+endif()
-+option(OPENMW_USE_SYSTEM_MYGUI "Use system provided mygui library" ${_harness_system_mygui})
-+unset(_harness_system_mygui)
- if(OPENMW_USE_SYSTEM_MYGUI)
-     set(_mygui_static_default OFF)
- else()
++    // Project Harness, 2026-12-31. Only the separate acceptance executable drives input.
++    void TravelWindow::onFrame(float dt)
++    {
++        WindowBase::onFrame(dt);
++#ifdef HARNESS_TRAVEL_TEST
++        static int frames = 0;
++        static bool selected = false;
++        if (selected || mPtr.isEmpty() || mPtr.getCellRef().getRefId() != ESM::RefId::stringRefId("darvame hleran")
++            || MWBase::Environment::get().getWindowManager()->getMode() != GM_Travel)
++            return;
++        if (++frames < 45)
++            return;
++        for (auto* button : mDestinationButtons)
++        {
++            if (button->getEnabled() && button->getUserString("Destination") == "Balmora")
++            {
++                selected = true;
++                Log(Debug::Info) << "[HARNESS_TRAVEL] destination=Balmora";
++                Log(Debug::Info) << "[HARNESS_TRAVEL] price=" << button->getUserString("price");
++                onTravelButtonClick(button);
++                return;
++            }
++        }
++#endif
++    }
++
+     void TravelWindow::onTravelButtonClick(MyGUI::Widget* sender)
+     {
+diff --git a/apps/openmw/mwgui/travelwindow.hpp b/apps/openmw/mwgui/travelwindow.hpp
+--- a/apps/openmw/mwgui/travelwindow.hpp
++++ b/apps/openmw/mwgui/travelwindow.hpp
+@@ -17,4 +17,5 @@
+     public:
+         TravelWindow();
++        void onFrame(float dt) override;
+ 
+         void setPtr(const MWWorld::Ptr& actor) override;
+diff --git a/apps/openmw/mwgui/windowmanagerimp.cpp b/apps/openmw/mwgui/windowmanagerimp.cpp
+--- a/apps/openmw/mwgui/windowmanagerimp.cpp
++++ b/apps/openmw/mwgui/windowmanagerimp.cpp
+@@ -1007,4 +1007,6 @@
+             = MWBase::Environment::get().getStateManager()->getState() != MWBase::StateManager::State_NoGame;
+ 
++        if (gameRunning && mDialogueWindow)
++            mDialogueWindow->pollFeedback();
+         if (gameRunning)
+             updateMap();
+diff --git a/apps/openmw/mwworld/worldimp.cpp b/apps/openmw/mwworld/worldimp.cpp
+--- a/apps/openmw/mwworld/worldimp.cpp
++++ b/apps/openmw/mwworld/worldimp.cpp
+@@ -106,4 +106,6 @@
+ #include "contentloader.hpp"
+ #include "esmloader.hpp"
++
++#include "../mwgui/harnessworld.inc"
+ 
+ namespace MWWorld
+@@ -368,4 +370,5 @@
+     void World::clear()
+     {
++        MWGui::HarnessWorld::clear();
+         mWeatherManager->clear();
+         mRendering->clear();
+@@ -1567,4 +1570,6 @@
+     void World::update(float duration, bool paused)
+     {
++        if (!paused)
++            MWGui::HarnessWorld::tick(duration);
+         if (mGoToJail && !paused)
+             goToJail();
+diff --git a/cmake/GitVersion.cmake b/cmake/GitVersion.cmake
+--- a/cmake/GitVersion.cmake
++++ b/cmake/GitVersion.cmake
+@@ -18,4 +18,9 @@
+ if (FULL_SUCCESS)
+     set(OPENMW_VERSION_COMMITHASH "${COMMITHASH}")
++    # Harness release checkout by SHA is shallow and may not include the tag ref.
++    # Only the verified upstream 0.52.0 commit matches the packaged resources.
++    if("${TAGHASH}" STREQUAL "" AND "${COMMITHASH}" STREQUAL "6624b6b9355a58d3f6f79a629c9694d904dc1b3c")
++        set(TAGHASH "${COMMITHASH}")
++    endif()
+     set(OPENMW_VERSION_TAGHASH "${TAGHASH}")
+     message(STATUS "OpenMW version ${OPENMW_VERSION}")

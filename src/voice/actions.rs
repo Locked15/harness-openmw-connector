@@ -1,12 +1,14 @@
 //! Action authority comes only from a direct player command and an explicit opt-in.
-use super::{Client, Job, RPC_LIMIT, Waiting, worker::Candidate};
+use super::{Client, Job, RPC_LIMIT, Waiting, target::snapshot, worker::Candidate};
 use crate::{
+    connectors::morrowind::willingness::{self, FollowFacts, assess},
+    dialogue::exact_command,
     director::{Actor, Decision, Intent, Observation, Pending, decide},
     ipc::Message,
     replay::Result,
 };
-use serde_json::json;
-use std::time::Instant;
+use serde_json::{Value, json};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, PartialEq)]
 pub(super) enum Command {
@@ -15,25 +17,50 @@ pub(super) enum Command {
     Request(Intent, String),
 }
 
-pub(super) fn parse(text: &str, people: &[Candidate], aim: Option<&str>) -> Command {
-    let normalized = text
-        .trim()
+fn normalized(text: &str) -> String {
+    text.trim()
         .trim_end_matches(['.', '!'])
         .trim()
-        .to_lowercase();
-    let (name, verb) = normalized
-        .split_once(',')
-        .map_or((None, normalized.as_str()), |(n, v)| {
-            (Some(n.trim()), v.trim())
-        });
-    let intent =
-        if verb == "/follow" || crate::dialogue::exact_command("voice.command.follow", verb) {
-            Intent::Follow
-        } else if verb == "/stop" || crate::dialogue::exact_command("voice.command.stop", verb) {
-            Intent::Stop
-        } else {
-            return Command::Dialogue;
-        };
+        .to_lowercase()
+}
+
+fn exact_intent(phrase: &str) -> Option<Intent> {
+    if phrase == "/follow"
+        || exact_command("voice.command.follow", phrase)
+        || willingness::request(phrase).is_some()
+    {
+        Some(Intent::Follow)
+    } else if phrase == "/stop" || exact_command("voice.command.stop", phrase) {
+        Some(Intent::Stop)
+    } else {
+        None
+    }
+}
+
+fn instruction(text: &str) -> Option<(Option<&str>, Intent, &str)> {
+    // Fixed phrases include commas. For natural requests the explicit
+    // addressee must be resolved before considering the aimed NPC.
+    if let Some(action) = exact_intent(text) {
+        return Some((None, action, text));
+    }
+    if let Some((name, request)) = text.split_once(',')
+        && !name.contains(['.', '!', '?'])
+    {
+        let phrase = request.trim();
+        if let Some(action) = exact_intent(phrase)
+            .or_else(|| willingness::requested(phrase).then_some(Intent::Follow))
+        {
+            return Some((Some(name.trim()), action, phrase));
+        }
+    }
+    willingness::requested(text).then_some((None, Intent::Follow, text))
+}
+
+pub(super) fn parse(text: &str, people: &[Candidate], aim: Option<&str>) -> Command {
+    let normalized = normalized(text);
+    let Some((name, intent, _)) = instruction(&normalized) else {
+        return Command::Dialogue;
+    };
     let mut matched = people.iter().filter(|(id, label, _)| match name {
         None => aim == Some(id.as_str()),
         Some(n) => {
@@ -50,6 +77,18 @@ pub(super) fn parse(text: &str, people: &[Candidate], aim: Option<&str>) -> Comm
         return Command::Ambiguous;
     }
     Command::Request(intent, id.clone())
+}
+
+fn follow_facts(data: &Value, npc: &str) -> Option<FollowFacts> {
+    let mut matched = data["characters"]
+        .as_array()?
+        .iter()
+        .filter(|row| row["characterId"] == npc);
+    let facts = matched.next()?.get("followFacts")?;
+    if matched.next().is_some() {
+        return None;
+    }
+    serde_json::from_value(facts.clone()).ok()
 }
 
 fn confirmed(
@@ -95,25 +134,40 @@ impl Client {
         let turn = self.turn.as_mut().unwrap();
         turn.npc = id;
         turn.mark(1);
-        let id = self.request_snapshot()?;
+        let id = if intent == Intent::Follow {
+            let request =
+                json!({"characterId":self.player,"maxDistanceMeters":15,"followNpcId":turn.npc});
+            self.deadline = Instant::now() + Duration::from_secs(2);
+            self.send("HarnessSnapshot", request)?
+        } else {
+            self.request_snapshot()?
+        };
         self.waiting = Some(Waiting::ActionCheck(id, intent));
         Ok(())
     }
 
     pub(super) fn dispatch_action(
         &mut self,
-        snapshot: u64,
+        snapshot_id: u64,
         intent: Intent,
-        people: Vec<Candidate>,
+        data: &Value,
     ) -> Result<()> {
         if Instant::now() >= self.deadline {
+            if intent == Intent::Follow {
+                return self.refuse_follow("missing_facts");
+            }
             return self.cancel();
         }
+        let people = snapshot(data);
         let turn = self.turn.as_ref().unwrap();
         let Some((id, label, distance)) = people.iter().find(|c| c.0 == turn.npc) else {
             return self.cancel();
         };
-        if !turn.candidates.iter().any(|c| &c.0 == id && &c.1 == label) || turn.aim != self.aim {
+        if !turn.candidates.iter().any(|c| &c.0 == id && &c.1 == label)
+            || turn.aim != self.aim
+            || parse(&turn.question, &people, turn.aim.as_deref())
+                != Command::Request(intent, id.clone())
+        {
             return self.cancel();
         }
         let actor = Actor {
@@ -123,10 +177,24 @@ impl Client {
         let Decision::Probe(kind) = decide(intent, self.allow_follow, &actor) else {
             return self.cancel();
         };
-        let id = self.send(
-            kind,
-            json!({"npcId":id,"snapshotId":snapshot,"sessionId":self.channel.session_id()}),
-        )?;
+        let mut payload =
+            json!({"npcId":id,"snapshotId":snapshot_id,"sessionId":self.channel.session_id()});
+        if intent == Intent::Follow {
+            let phrase = normalized(&turn.question);
+            let Some((_, Intent::Follow, request)) = instruction(&phrase) else {
+                return self.cancel();
+            };
+            let facts = follow_facts(data, id);
+            let reason = match assess(facts.as_ref(), request) {
+                Ok(reason) => reason,
+                Err(refusal) => {
+                    let code = serde_json::to_value(refusal)?;
+                    return self.refuse_follow(code.as_str().ok_or("invalid refusal")?);
+                }
+            };
+            payload["agreement"] = json!({"reason":reason,"npcId":id,"sessionId":self.channel.session_id(),"snapshotId":snapshot_id});
+        }
+        let id = self.send(kind, payload)?;
         self.waiting = Some(Waiting::ActionResult(id, intent, self.memory.epoch()));
         self.deadline = Instant::now() + RPC_LIMIT;
         self.status("voice.status.movement")
@@ -139,6 +207,17 @@ impl Client {
         intent: Intent,
         epoch: u64,
     ) -> Result<()> {
+        if intent == Intent::Follow
+            && msg.data["sessionId"] == self.channel.session_id()
+            && msg.data["npcId"] == self.turn.as_ref().unwrap().npc
+            && epoch == self.memory.epoch()
+            && Instant::now() < self.deadline
+            && let Some(
+                code @ ("facts_changed" | "no_agreement" | "unwilling" | "unavailable" | "busy"),
+            ) = msg.data["error"].as_str()
+        {
+            return self.refuse_follow(code);
+        }
         let turn = self.turn.as_mut().unwrap();
         let pending = Pending {
             npc: &turn.npc,
@@ -160,6 +239,16 @@ impl Client {
             (true, Intent::Stop) => "voice.action.stop",
             _ => "voice.action.unconfirmed",
         };
+        self.action_reply(key)
+    }
+
+    pub(super) fn refuse_follow(&mut self, code: &str) -> Result<()> {
+        println!("action=Follow refused={code}");
+        self.action_reply(&format!("voice.refusal.{code}"))
+    }
+
+    fn action_reply(&mut self, key: &str) -> Result<()> {
+        let turn = self.turn.as_mut().unwrap();
         let reply = crate::dialogue::voice_text(self.language == "en", key);
         turn.answer = reply.to_string();
         turn.mark(2);
@@ -308,5 +397,275 @@ mod tests {
         assert!(!accepts(data.clone()));
         data["displacementMeters"] = json!(0.02);
         assert!(accepts(data));
+    }
+}
+
+#[cfg(test)]
+mod agreement_tests {
+    use super::*;
+    use crate::{
+        director::Slots,
+        ipc::{Channel, Event},
+        memory::Memory,
+        providers::{Profile, Provider},
+        voice::worker::Worker,
+    };
+
+    const HELP: &str = "Fargoth, please come with me for a moment, I need your help.";
+    const FAVOR: &str = "Фаргот, я тебе помог, пожалуйста, пойдём со мной.";
+
+    fn facts() -> Value {
+        json!({"disposition":90,"speech":70,"personality":65,"intelligence":50,"reputation":0,
+            "resistance":50,"busy":false,"duty":false,"hasMotive":false})
+    }
+
+    fn scene(facts: Value) -> Value {
+        json!({"characters":[
+            {"characterId":"guard","name":"Guard","distanceMeters":1,"followFacts":self::facts()},
+            {"characterId":"fargoth","name":"Fargoth","distanceMeters":2,"followFacts":facts}
+        ]})
+    }
+
+    fn reply(client: &mut Client, kind: &str, id: u64, data: Value) {
+        client
+            .response(&Message {
+                id: 10,
+                kind: kind.into(),
+                response_to: Some(id),
+                data,
+            })
+            .unwrap();
+    }
+
+    // Exercise the real channel and turn state machine without a game, audio or network.
+    fn request(text: &str, lang: &'static str) -> (Client, u64) {
+        let session = "h1-test";
+        let mut channel = Channel::new(session);
+        channel
+            .receive(Event::Message(Message {
+                id: 1,
+                kind: "StartSessionAck".into(),
+                response_to: None,
+                data: json!({"sessionId":session}),
+            }))
+            .unwrap();
+        let profile = Profile::parse(crate::replay::PROFILE).unwrap();
+        let mut client = Client {
+            root: Default::default(),
+            channel,
+            worker: Worker::spawn(Provider::new(profile, false).unwrap(), lang),
+            memory: Memory::open(":memory:").unwrap(),
+            slots: Slots::default(),
+            origin: Instant::now(),
+            player: Some("player".into()),
+            aim: Some("fargoth".into()),
+            last: None,
+            hold: None,
+            turn: None,
+            waiting: None,
+            deadline: Instant::now(),
+            connected: true,
+            dirty: false,
+            microphone: false,
+            mic_once: false,
+            live: false,
+            allow_follow: true,
+            language: lang,
+        };
+        client.begin(Instant::now(), None, text.into()).unwrap();
+        let first = client.channel.queue.back().unwrap();
+        assert_eq!(first.kind, "GetCharactersWhoHear");
+        assert!(first.data.get("followNpcId").is_none());
+        let id = first.id;
+        // First-snapshot facts are deliberately attractive. Only the second may authorize.
+        reply(&mut client, "GetCharactersWhoHear", id, scene(facts()));
+        let snapshot = client.channel.queue.back().unwrap().id;
+        (client, snapshot)
+    }
+
+    fn actions(client: &Client) -> Vec<&Message> {
+        client
+            .channel
+            .queue
+            .iter()
+            .filter(|m| matches!(m.kind.as_str(), "HarnessFollow" | "HarnessStop"))
+            .collect()
+    }
+
+    #[test]
+    fn only_a_fresh_addressed_snapshot_can_authorize_once() {
+        for (text, reason) in [
+            (HELP, "brief_help"),
+            (
+                "Пожалуйста, пойдём со мной ненадолго, мне нужна твоя помощь.",
+                "brief_help",
+            ),
+            (FAVOR, "favor"),
+            ("I helped you, please come with me.", "favor"),
+        ] {
+            let (mut client, id) = request(text, "ru");
+            let second = client.channel.queue.back().unwrap();
+            assert_eq!(second.kind, "HarnessSnapshot");
+            assert_eq!(second.data["followNpcId"], "fargoth");
+            let mut good = facts();
+            good["hasMotive"] = json!(true);
+            reply(&mut client, "GetCharactersWhoHear", id, scene(good.clone()));
+            reply(&mut client, "HarnessSnapshot", id - 1, scene(good.clone()));
+            assert!(actions(&client).is_empty());
+            reply(&mut client, "HarnessSnapshot", id, scene(good.clone()));
+            reply(&mut client, "HarnessSnapshot", id, scene(good));
+            let commands = actions(&client);
+            assert_eq!(commands.len(), 1);
+            assert_eq!(commands[0].kind, "HarnessFollow");
+            assert_eq!(
+                commands[0].data,
+                json!({"npcId":"fargoth","snapshotId":id,"sessionId":"h1-test",
+                "agreement":{"reason":reason,"npcId":"fargoth","snapshotId":id,"sessionId":"h1-test"}})
+            );
+            assert!(client.turn.as_ref().unwrap().answer.is_empty());
+            let command_id = commands[0].id;
+            reply(
+                &mut client,
+                "HarnessActionResult",
+                command_id,
+                json!({"sessionId":"h1-test","npcId":"fargoth","error":"facts_changed"}),
+            );
+            assert_eq!(
+                client.turn.as_ref().unwrap().answer,
+                crate::dialogue::voice_text(false, "voice.refusal.facts_changed")
+            );
+        }
+    }
+
+    #[test]
+    fn refusal_speaks_without_dispatch_or_borrowing_another_actors_facts() {
+        for (text, lang, evidence, code) in [
+            ("/follow", "en", facts(), "no_request"),
+            ("Фаргот, иди за мной!", "ru", facts(), "no_request"),
+            (FAVOR, "ru", facts(), "no_motive"),
+            (
+                "Фаргот, тебя опять обкрадывают. Пойдём со мной.",
+                "ru",
+                facts(),
+                "need_details",
+            ),
+            (
+                "Fargoth, they are robbing you again. I can help, come with me.",
+                "en",
+                facts(),
+                "distrust",
+            ),
+            ("Fargoth, follow me or else!", "en", facts(), "unsafe"),
+            (HELP, "en", Value::Null, "missing_facts"),
+            (HELP, "ru", json!({"disposition":100}), "missing_facts"),
+            (
+                HELP,
+                "en",
+                {
+                    let mut f = facts();
+                    f["busy"] = json!(true);
+                    f
+                },
+                "busy",
+            ),
+            (
+                HELP,
+                "ru",
+                {
+                    let mut f = facts();
+                    f["duty"] = json!(true);
+                    f
+                },
+                "duty",
+            ),
+            (
+                HELP,
+                "en",
+                {
+                    let mut f = facts();
+                    f["disposition"] = json!(10);
+                    f
+                },
+                "unpersuaded",
+            ),
+        ] {
+            let (mut client, id) = request(text, lang);
+            reply(&mut client, "HarnessSnapshot", id, scene(evidence));
+            assert!(actions(&client).is_empty());
+            let answer = &client.turn.as_ref().unwrap().answer;
+            assert!(!answer.is_empty());
+            assert_eq!(
+                answer,
+                crate::dialogue::voice_text(lang == "en", &format!("voice.refusal.{code}"))
+            );
+            assert!(matches!(client.waiting, Some(Waiting::Model)));
+        }
+    }
+
+    #[test]
+    fn fresh_personal_evidence_can_lower_the_follow_threshold() {
+        for (phrase, flag, reason) in [
+            (
+                "Фаргот, тебя опять обкрадывают. Я хочу помочь, пойдём со мной!",
+                "repeatedTheft",
+                "known_theft",
+            ),
+            (
+                "Fargoth, fire! Come with me to safety.",
+                "observedDanger",
+                "known_danger",
+            ),
+            (
+                "The pump is broken by the well. Come with me to check it.",
+                "observedProblem",
+                "known_problem",
+            ),
+        ] {
+            for witnessed in [false, true] {
+                let (mut client, id) = request(phrase, "ru");
+                let mut f = facts();
+                f["disposition"] = json!(45);
+                f[flag] = json!(witnessed);
+                let mut current = scene(f);
+                current["characters"][0]["followFacts"][flag] = json!(true);
+                reply(&mut client, "HarnessSnapshot", id, current);
+                let sent = actions(&client);
+                if witnessed {
+                    assert_eq!(sent.len(), 1, "{phrase}");
+                    assert_eq!(sent[0].data["npcId"], "fargoth");
+                    assert_eq!(sent[0].data["agreement"]["reason"], reason);
+                } else {
+                    assert!(sent.is_empty(), "{phrase}");
+                    assert!(!client.turn.as_ref().unwrap().answer.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn changed_or_expired_target_cannot_move_and_stop_needs_no_agreement() {
+        let (mut client, id) = request(HELP, "en");
+        let mut collision = scene(facts());
+        collision["characters"][0]["name"] = json!("Fargoth");
+        reply(&mut client, "HarnessSnapshot", id, collision);
+        assert!(actions(&client).is_empty());
+        let (mut client, id) = request(HELP, "en");
+        client.deadline = Instant::now();
+        reply(&mut client, "HarnessSnapshot", id, scene(facts()));
+        assert!(actions(&client).is_empty());
+        assert_eq!(
+            client.turn.as_ref().unwrap().answer,
+            crate::dialogue::voice_text(true, "voice.refusal.missing_facts")
+        );
+        let (mut client, id) = request("/stop", "en");
+        assert_eq!(
+            client.channel.queue.back().unwrap().kind,
+            "GetCharactersWhoHear"
+        );
+        reply(&mut client, "GetCharactersWhoHear", id, scene(Value::Null));
+        let commands = actions(&client);
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].kind, "HarnessStop");
+        assert!(commands[0].data.get("agreement").is_none());
     }
 }

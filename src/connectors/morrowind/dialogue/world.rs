@@ -24,6 +24,9 @@ fn classify(request: &Request) -> Option<Decision> {
         return None;
     }
     let q = locale::normalize(&request.query);
+    if super::route::quoted(&request.query) {
+        return None;
+    }
     let matches = |word: &str| locale::mentions(&q, &format!("world_intent.{word}"));
     let bracketed = request.query.trim_start().starts_with('[');
     let strike = matches("strike");
@@ -33,6 +36,9 @@ fn classify(request: &Request) -> Option<Decision> {
     let named = locale::keys("world_noun.").any(|k| locale::mentions(&q, k));
     if locale::mentions(&q, "world_query.seen") {
         return Some(Decision::Recall);
+    }
+    if locale::mentions(&q, "skeptic.report") {
+        return None;
     }
     if named && locale::mentions(&q, "world_query.where") {
         return Some(Decision::Locate);
@@ -57,10 +63,15 @@ fn classify(request: &Request) -> Option<Decision> {
     if moving {
         return Some(Decision::Act(Verb::Move));
     }
+    if take && !bracketed && locale::mentions(&q, "skeptic.theft_report") {
+        return Some(Decision::Say("voice.refusal.need_details"));
+    }
     if take && (named || bracketed || !locale::mentions(&q, "intent.travel")) {
         return Some(Decision::Act(Verb::Take));
     }
-    if matches("insult") {
+    // Disposition is a native effect. A quoted or third-person insult must
+    // never penalize the player just because a slur appears in a sentence.
+    if locale::terms("world_intent.insult").any(|phrase| q == phrase) {
         return Some(Decision::Insult);
     }
     bracketed.then_some(Decision::Say("world.unclear"))
@@ -113,9 +124,42 @@ fn locate(request: &Request) -> std::result::Result<&environment::Item, &'static
     Ok(*item)
 }
 
+// A throw or strike in the dialogue adapter can only target the current NPC.
+// The open window alone is not evidence that the player meant to hit them.
+fn addressed_target(request: &Request, scene: &Snapshot) -> bool {
+    let words = locale::normalize(&request.query);
+    let actor = scene.target.record_id.to_lowercase().replace(' ', "_");
+    if locale::mentions(&words, "skeptic.other_target") {
+        return false;
+    }
+    let named = |id: &str| {
+        super::mentions_npc(id, "", &words)
+            || locale::mentions(&words, &format!("alias.{id}"))
+            || locale::mentions(&words, &format!("skeptic.target.{id}"))
+    };
+    if locale::keys("name.")
+        .filter_map(|k| k.strip_prefix("name."))
+        .any(|id| id != actor && named(id))
+    {
+        return false;
+    }
+    if locale::mentions(&words, "skeptic.smith") {
+        return request.profession.as_deref().map_or_else(
+            || locale::terms("skeptic.smith_records").any(|id| id == actor),
+            |id| id.eq_ignore_ascii_case("smith"),
+        );
+    }
+    named(&actor)
+        || super::mentions_npc(&actor, &request.npc, &words)
+        || locale::mentions(&words, "skeptic.direct_target")
+}
+
 fn resolve(request: &Request, verb: Verb) -> std::result::Result<(Plan, String), &'static str> {
     let item = locate(request)?;
     let scene = request.scene.as_ref().ok_or("world.denied")?;
+    if matches!(verb, Verb::Throw | Verb::Strike) && !addressed_target(request, scene) {
+        return Err("world.target_unclear");
+    }
     let intent = Intent {
         uid: item.uid.clone(),
         verb,

@@ -8,6 +8,37 @@ fn contains(words: &str, phrase: &str) -> bool {
     !phrase.is_empty() && format!(" {words} ").contains(&format!(" {phrase} "))
 }
 
+// Keep punctuation until after checking whether this is a quotation or
+// reported speech. Neither can authorize an action in the native window.
+pub(super) fn quoted(query: &str) -> bool {
+    let text = query.trim();
+    text.contains(['"', '«', '»', '“', '”', '„', '‘', '`']) || text.starts_with('\'')
+}
+
+fn travel_request(query: &str, words: &str) -> bool {
+    if keys("draft.travel.").any(|key| {
+        [true, false]
+            .into_iter()
+            .any(|en| normalize(super::locale::text(en, key)) == words)
+    }) {
+        return true;
+    }
+    // A courteous negative question can follow a separate introductory sentence.
+    // Never let an isolated "seat" override an actual refusal.
+    let tail = normalize(
+        query
+            .trim_end_matches(['.', '!', '?', ' '])
+            .rsplit(['.', '!', '?'])
+            .next()
+            .unwrap_or_default(),
+    );
+    terms("skeptic.travel_request").any(|prefix| {
+        tail.strip_prefix(prefix).is_some_and(|rest| {
+            (rest.is_empty() || rest.starts_with(' ')) && !mentions(rest, "intent.negative")
+        })
+    }) && !mentions(words, "skeptic.travel_refusal")
+}
+
 fn unique(mut hits: impl Iterator<Item = usize>) -> Option<usize> {
     let first = hits.next()?;
     hits.next().is_none().then_some(first)
@@ -98,11 +129,18 @@ pub(super) fn select(request: &Request) -> Option<usize> {
         return None;
     }
     let words = normalize(&request.query);
-    if words.is_empty() {
+    if words.is_empty() || quoted(&request.query) {
         return None;
     }
     let actions = &request.actions;
     if actions.iter().any(|a| a.kind == "choice") {
+        // Normalization would turn "-1" and "Yes?" into actionable answers.
+        if request
+            .query
+            .contains(['?', '？', '[', ']', '+', '-', '−', '–', '—'])
+        {
+            return None;
+        }
         return choice(&words, actions);
     }
     let exact = || {
@@ -115,7 +153,19 @@ pub(super) fn select(request: &Request) -> Option<usize> {
     if exact().next().is_some() {
         return unique(exact());
     }
-    if mentions(&words, "intent.negative") {
+    if travel_request(&request.query, &words) {
+        return unique(
+            actions
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| a.kind == "travel")
+                .map(|(i, _)| i),
+        );
+    }
+    if mentions(&words, "intent.negative")
+        || mentions(&words, "intent.name")
+        || mentions(&words, "skeptic.report")
+    {
         return None;
     }
     let topics = || {
