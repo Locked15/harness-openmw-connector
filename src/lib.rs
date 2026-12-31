@@ -1,3 +1,5 @@
+mod dll;
+pub use dll::omwse_dialogue_v1;
 pub mod audio;
 pub mod compatibility;
 pub mod connectors;

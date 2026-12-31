@@ -169,7 +169,7 @@ def stop_client(client):
 def launch(args, artifact, digest, dialogue_profile, env):
     bottle = LAB / "Bottle"
     drive = bottle / "drive_c"
-    subprocess.run(["cargo", "build", "--locked"], cwd=ROOT, check=True)
+    subprocess.run(["cargo", "build", "--locked", "--features", "dev-cli"], cwd=ROOT, check=True)
     game, profile = prepare(drive, artifact, digest, args.in_world)
     ipc = game / "Harness"
     # Also detect a game left running after an interrupted launcher.

@@ -7,7 +7,7 @@ with TemporaryDirectory() as tmp:
     mod = Path(tmp) / "Zdo"
     log = Path(tmp) / "openmw.log"
     log.touch()
-    cargo = ["cargo", "run", "--quiet", "--locked", "--"]
+    cargo = ["cargo", "run", "--features", "dev-cli", "--quiet", "--locked", "--"]
     run([*cargo, "prepare", mod], check=True)
     (mod / "zdorpgai.omwscripts").touch()
     commands = mod / "zdorpgai_to_mod.txt"

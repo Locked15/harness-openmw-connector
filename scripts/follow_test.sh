@@ -24,7 +24,7 @@ test -n "$uuid" && test "$("$cx/bin/cxbottle" --bottle "$b" --get-uuid)" = "$uui
     exit 1
 }
 cd "$repo"
-cargo build --offline --locked --bin harness
+cargo build --offline --locked --features dev-cli --bin harness
 cd "$b/drive_c"
 for file in OpenMW52/openmw.exe GameData/Morrowind.esm GameData/Morrowind.bsa GameData/Tribunal.esm GameData/Tribunal.bsa GameData/Bloodmoon.esm GameData/Bloodmoon.bsa; do
     test -f "$file" || { echo "Missing $file" >&2; exit 1; }

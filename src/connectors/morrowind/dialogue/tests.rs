@@ -238,6 +238,7 @@ fn blocked_provider_expires_locally() {
     let (outgoing, _unavailable) = mpsc::sync_channel(0);
     let (_sender, incoming) = mpsc::channel();
     let mut adapter = Adapter {
+        _worker: Worker(None),
         world: world::World::default(),
         seen: HashSet::new(),
         pending: None,

@@ -51,10 +51,10 @@ def configure(name):
     with tempfile.NamedTemporaryFile(mode="w", dir=local, encoding="utf-8") as draft:
         draft.write("\n".join(lines)+"\n")
         draft.flush()
-        checked = subprocess.run(["cargo", "run", "--quiet", "--offline", "--locked", "--",
+        checked = subprocess.run(["cargo", "run", "--features", "dev-cli", "--quiet", "--offline", "--locked", "--",
                                   "check-profile", draft.name], cwd=root, capture_output=True)
         if checked.returncode:
-            sys.exit("Проверьте HTTPS-адрес и идентификаторы. Нужна локальная сборка cargo build --locked.")
+            sys.exit("Проверьте HTTPS-адрес и идентификаторы. Нужна локальная сборка cargo build --locked --features dev-cli.")
         if (keys / name).exists():
             sys.exit("Такое имя ключа занято. Укажите другое имя профиля.")
         save(keys, name, getpass.getpass("Ключ LiteLLM (скрытый ввод) > "))

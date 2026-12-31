@@ -37,7 +37,7 @@ def start(microphone):
     if sys.platform != "darwin" or not LAB.is_dir():
         raise RuntimeError("This launcher requires the isolated macOS lab.")
     os.umask(0o077)
-    build = ["cargo", "build", "--locked"]
+    build = ["cargo", "build", "--locked", "--features", "dev-cli"]
     if microphone:
         build.extend(["--features", "microphone"])
     subprocess.run(build, cwd=ROOT, check=True)

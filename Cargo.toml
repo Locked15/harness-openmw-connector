@@ -7,9 +7,11 @@ license = "GPL-3.0-only"
 publish = false
 
 [lib]
+crate-type = ["rlib", "cdylib"]
 name = "harness"
 
 [[bin]]
+required-features = ["dev-cli"]
 name = "harness"
 path = "src/main.rs"
 
@@ -22,7 +24,13 @@ libc = "0.2"
 ctrlc = "3"
 
 [features]
+default = []
+dev-cli = []
 microphone = ["harness-core/microphone"]
 
 [build-dependencies]
 cc = "1"
+
+[[test]]
+name = "extension_contract"
+required-features = ["dev-cli"]
