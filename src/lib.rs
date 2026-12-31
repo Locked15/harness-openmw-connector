@@ -8,3 +8,5 @@ pub mod memory;
 pub mod providers;
 pub mod replay;
 pub mod voice;
+
+pub mod omwse;
