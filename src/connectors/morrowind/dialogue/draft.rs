@@ -173,6 +173,7 @@ fn generated(job: &Job, index: usize, text: &str) -> bool {
     if job.request.actions[index].kind == "travel"
         && (!balmora(job)
             || locale::mentions(&words, "draft.other_stop")
+            || locale::mentions(&words, "draft.unknown_transport")
             || !locale::terms("topic.balmora").any(|alias| {
                 words
                     .split_whitespace()
@@ -391,6 +392,8 @@ mod tests {
             "Что скажешь про Балмору?",
             "[Бью кузнеца] Ты везёшь до Балморы?",
             "Can I travel to Balmora via Vivec?",
+            "Какие у вас лошади, отвезёте меня в Балмору?",
+            "Can your horses take me to Balmora?",
             "Я могу предложить поездку до Балморы?",
             "Поедем до Балморы за 10 монет?",
         ] {
