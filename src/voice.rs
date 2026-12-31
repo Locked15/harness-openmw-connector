@@ -88,6 +88,7 @@ struct Client {
     connected: bool,
     dirty: bool,
     microphone: bool,
+    mic_once: bool,
     live: bool,
     allow_follow: bool,
     language: &'static str,
@@ -192,7 +193,16 @@ impl Client {
         let start = Instant::now();
         let pcm = match hold.device {
             Some(c) => match c.finish() {
-                Ok(samples) => samples,
+                Ok(samples) => {
+                    if self.mic_once {
+                        self.microphone = false;
+                        println!(
+                            "Offline microphone test completed, input_ms={}, device closed",
+                            samples.len() / 16
+                        );
+                    }
+                    samples
+                }
                 Err(message) => {
                     eprintln!("{message}");
                     return self.cancel();
@@ -467,23 +477,25 @@ impl Client {
 pub fn run(args: &[String]) -> Result<()> {
     let [dir, log, profile, flags @ ..] = args else {
         return Err(
-            "run <mod-dir> <openmw.log> <profile.toml> [--live] [--mic] [--en] [--world=<name>]"
+            "run <mod-dir> <openmw.log> <profile.toml> [--live] [--mic|--mic-once] [--allow-follow] [--en] [--world=<name>]"
                 .into(),
         );
     };
-    let allow_follow = flags.iter().any(|f| f == "--allow-follow");
-    let flags: Vec<_> = flags
-        .iter()
-        .filter(|f| f.as_str() != "--allow-follow")
-        .collect();
-    if flags
-        .iter()
-        .any(|f| !matches!(f.as_str(), "--live" | "--mic" | "--en") && !f.starts_with("--world="))
-    {
+    if flags.iter().any(|f| {
+        !matches!(
+            f.as_str(),
+            "--live" | "--mic" | "--mic-once" | "--allow-follow" | "--en"
+        ) && !f.starts_with("--world=")
+    }) {
         return Err("unknown run option".into());
     }
-    let enabled = |option: &str| flags.iter().any(|f| f.as_str() == option);
-    let microphone = enabled("--mic");
+    let enabled = |option: &str| flags.iter().any(|f| f == option);
+    let mic_once = enabled("--mic-once");
+    if mic_once && (enabled("--live") || enabled("--mic")) {
+        return Err("--mic-once is for an offline test only".into());
+    }
+    let microphone = enabled("--mic") || mic_once;
+    let allow_follow = enabled("--allow-follow");
     if microphone && !cfg!(feature = "microphone") {
         return Err("rebuild with --features microphone".into());
     }
@@ -551,6 +563,7 @@ pub fn run(args: &[String]) -> Result<()> {
         connected: false,
         dirty: true,
         microphone,
+        mic_once,
         live,
     };
     println!(
