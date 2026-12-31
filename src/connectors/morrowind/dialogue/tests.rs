@@ -379,3 +379,26 @@ fn visible_gear_changes_greeting_without_affecting_the_script() {
         }
     }
 }
+
+#[test]
+fn item_action_text_never_selects_an_option_by_substring() {
+    let topics = [("topic", "топор"), ("topic", "cup"), ("travel", "Travel")];
+    for query in [
+        "Хватаю топор и бью кузнеца",
+        "I grab the cup",
+        "[Travel]",
+        "Travel [stop]",
+        "[I move the cup]",
+    ] {
+        assert_eq!(
+            route::select(&request("ask", query, &topics)),
+            None,
+            "{query}"
+        );
+    }
+    assert_eq!(
+        route::select(&request("ask", "Расскажи про топор", &topics)),
+        Some(0)
+    );
+    assert_eq!(route::select(&request("ask", "Travel", &topics)), Some(2));
+}

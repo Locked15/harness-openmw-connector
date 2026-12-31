@@ -3,12 +3,16 @@
 set -eu
 umask 077
 usage() {
-    echo 'Usage: sh scripts/travel_lab.sh <artifact-directory> [--live <profile.toml> | --world take|throw|strike | --escort]' >&2
+    echo 'Usage: sh scripts/travel_lab.sh <artifact-directory> [--live <profile.toml> | --world take|throw|strike | --escort | --free barter|pickup]' >&2
     exit 2
 }
 repo=$(cd "$(dirname "$0")/.." && pwd -P)
 mode=travel
-if [ "${2:-}" = --escort ]; then
+if [ "${2:-}" = --free ]; then
+    test "$#" -eq 3 || usage
+    case "$3" in barter|pickup) mode=$3 ;; *) usage ;; esac
+    set -- "$1"
+elif [ "${2:-}" = --escort ]; then
     test "$#" -eq 2 || usage
     mode=escort
     set -- "$1"
@@ -99,7 +103,11 @@ printf '%s  %s/openmw-test.exe\n' "$digest" "$game" | shasum -a 256 -c -
 mkdir "$game/Harness" "$id/scripts"
 printf 'rewrite\n' > "$game/Harness/mode.txt"
 cp "$repo/profiles/settings.cfg" "$id/"
-if [ "$mode" = travel ] || [ "$mode" = escort ]; then
+if [ "$mode" = barter ] || [ "$mode" = pickup ]; then
+    fixture=free
+    start="Seyda Neen, Arrille's Tradehouse"
+    if [ "$mode" = pickup ]; then start='Seyda Neen'; fi
+elif [ "$mode" = travel ] || [ "$mode" = escort ]; then
     start='Seyda Neen'
     fixture="$mode"
     if [ "$mode" = escort ]; then
@@ -112,6 +120,21 @@ else
 fi
 cp "$repo/tests/$fixture/harness-$fixture-test.omwscripts" "$id/"
 cp -R "$repo/tests/$fixture/scripts/harness_$fixture" "$id/scripts/"
+if [ "$fixture" = free ]; then
+    printf "return '%s'\n" "$mode" > "$id/scripts/harness_free/mode.lua"
+    "$repo/target/debug/harness" prepare "$id/Zdo"
+    cp -R "$repo/openmw/zdorpgai/." "$id/Zdo/"
+    python3 -B - "$id/Zdo/scripts/zdorpgai" "$repo/tests/free/fixture.lua" <<'STAGE'
+from pathlib import Path
+import sys
+folder=Path(sys.argv[1])
+p=folder/'free.lua'
+p.write_text(p.read_text().removesuffix('return editor\n')+Path(sys.argv[2]).read_text())
+p=folder/'player.lua'
+p.write_text(p.read_text().replace('        HarnessBarter = openBarter,','        FreeTest = free.test,\n        HarnessBarter = openBarter,'))
+STAGE
+    touch "$id/openmw.log" "$game/Harness/test-purchase.flag"
+fi
 if [ "$fixture" = world ]; then
     printf "return '%s'\n" "$mode" > "$id/scripts/harness_world/mode.lua"
 fi
@@ -119,6 +142,7 @@ fi
     printf 'user-data="C:\\%s"\n' "$id"
     echo 'data="../GameData"'
     echo 'data-local="."'
+    if [ "$fixture" = free ]; then echo 'data="./Zdo"'; fi
     echo 'content=Morrowind.esm'
     echo 'fallback-archive=Morrowind.bsa'
     for dlc in Tribunal Bloodmoon; do
@@ -126,6 +150,7 @@ fi
         echo "content=$dlc.esm"
         echo "fallback-archive=$dlc.bsa"
     done
+    if [ "$fixture" = free ]; then echo 'content=zdorpgai.omwscripts'; fi
     echo "content=harness-$fixture-test.omwscripts"
 } > "$id/openmw.cfg"
 
@@ -148,6 +173,7 @@ trap 'exit 130' INT HUP TERM
 echo "$id"
 cd "$game"
 set -- dialogue "$PWD/Harness" "$profile"
+if [ "$fixture" = free ]; then set -- run "$drive/$id/Zdo" "$drive/$id/openmw.log" "$profile" "--dialogue-dir=$PWD/Harness"; fi
 if [ "$live" = yes ]; then set -- "$@" --live --limit=8; fi
 "$repo/target/debug/harness" "$@" > "$client_log" 2>&1 &
 client=$!
@@ -171,6 +197,8 @@ kill -0 "$client" 2>/dev/null || { echo 'Dialogue client exited early' >&2; rc=1
 stop_client
 if [ "$fixture" = travel ]; then
     python3 "$repo/scripts/check_travel.py" "$drive/$id/openmw.log"
+elif [ "$fixture" = free ]; then
+    python3 -B "$repo/scripts/check_free.py" "$drive/$id/openmw.log" "$mode"
 elif [ "$fixture" = escort ]; then
     python3 -B "$repo/scripts/check_escort.py" "$drive/$id/openmw.log"
 else

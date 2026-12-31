@@ -470,6 +470,7 @@ mod agreement_tests {
             mic_once: false,
             live: false,
             allow_follow: true,
+            barter_dir: None,
             language: lang,
         };
         client.begin(Instant::now(), None, text.into()).unwrap();

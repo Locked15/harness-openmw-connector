@@ -687,3 +687,66 @@ void DialogueWindow::pollChat()
             mHint->setOnlyText(mLabels[10]);
     }
 }
+
+    // A spoken request stages a single item in the real, initially empty basket.
+    void TradeWindow::prepareSpokenItem(
+        const MWWorld::Ptr& merchant, const std::string& ticket, const std::string& product)
+    {
+        const auto deny = [&ticket](const char* reason) {
+            Log(Debug::Info) << "[HARNESS_BARTER] ticket=" << ticket << " denied=" << reason;
+        };
+        const auto windows = MWBase::Environment::get().getWindowManager();
+        auto* basket = windows->getInventoryWindow()->getTradeModel();
+        if (!isVisible() || mPtr != merchant || !mTradeModel || !basket || mCurrentBalance || mCurrentMerchantOffer
+            || !basket->getItemsBorrowedToUs().empty() || !mTradeModel->getItemsBorrowedToUs().empty())
+            return deny("basket_busy");
+        int selected = -1;
+        for (size_t i = 0; i < mTradeModel->getItemCount(); ++i)
+        {
+            const auto stack = mTradeModel->getItem(static_cast<int>(i));
+            const auto& item = stack.mBase;
+            if (item.isEmpty() || !Misc::StringUtils::ciEqual(item.getCellRef().getRefId().serializeText(), product))
+                continue;
+            const auto& cls = item.getClass();
+            const auto& ref = item.getCellRef();
+            if (selected >= 0)
+                return deny("ambiguous_stack");
+            if (stack.mCount == 0 || stack.mType != ItemStack::Type_Normal || stack.mFlags != 0
+                || !ref.getSoul().empty()
+                || (cls.hasItemHealth(item) && cls.getItemHealth(item) != cls.getItemMaxHealth(item)))
+                return deny("item_condition");
+            if (!cls.getScript(item).empty() || item.getRefData().getLuaScripts())
+                return deny("scripted");
+            if (!MWBase::Environment::get().getMechanicsManager()->getStolenItemOwners(ref.getRefId()).empty())
+                return deny("stolen");
+            selected = static_cast<int>(i);
+        }
+        if (selected < 0)
+            return deny("not_for_sale");
+        const auto id = mTradeModel->getItem(selected).mBase.getCellRef().getRefId();
+        mItemToSell = selected;
+        sellItem(nullptr, 1);
+        const auto bought = basket->getItemsBorrowedToUs();
+        if (bought.size() != 1 || bought.front().mCount != 1 || bought.front().mBase.getCellRef().getRefId() != id
+            || !mTradeModel->getItemsBorrowedToUs().empty() || mCurrentBalance >= 0
+            || mCurrentBalance != mCurrentMerchantOffer)
+            return deny("offer_mismatch");
+        const int price = -mCurrentBalance;
+        Log(Debug::Info) << "[HARNESS_BARTER] ticket=" << ticket << " price=" << price;
+#ifdef HARNESS_TRAVEL_TEST
+        if (!std::filesystem::is_regular_file("Harness/test-purchase.flag"))
+            return;
+        const auto player = MWMechanics::getPlayer();
+        auto& bag = player.getClass().getContainerStore(player);
+        const int before = bag.count(id);
+        const int gold = bag.count(MWWorld::ContainerStore::sGoldId);
+        const int pool = getMerchantGold();
+        onOfferButtonClicked(nullptr);
+        if (windows->getMode() != GM_Barter && bag.count(id) == before + 1
+            && bag.count(MWWorld::ContainerStore::sGoldId) == gold - price
+            && merchant.getClass().getCreatureStats(merchant).getGoldPool() == pool + price)
+            Log(Debug::Info) << "[HARNESS_BARTER] ticket=" << ticket << " purchased=1";
+        else
+            deny(windows->getMode() == GM_Barter ? "offer_refused" : "receipt_mismatch");
+#endif
+    }

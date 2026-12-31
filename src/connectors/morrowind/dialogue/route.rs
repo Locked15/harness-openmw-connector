@@ -125,11 +125,14 @@ fn topic_matches(words: &str, label: &str) -> bool {
 }
 
 pub(super) fn select(request: &Request) -> Option<usize> {
-    if request.kind != Kind::Ask {
+    if request.kind != Kind::Ask || request.query.contains(['[', ']']) {
         return None;
     }
     let words = normalize(&request.query);
-    if words.is_empty() || quoted(&request.query) {
+    if words.is_empty()
+        || quoted(&request.query)
+        || (super::world::player_action(&words) && !mentions(&words, "intent.travel"))
+    {
         return None;
     }
     let actions = &request.actions;

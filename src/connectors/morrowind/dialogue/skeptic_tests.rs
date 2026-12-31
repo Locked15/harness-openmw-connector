@@ -187,21 +187,21 @@ fn a_title_or_quoted_favor_grants_no_authority() {
 #[test]
 fn violence_requires_positive_identification_of_the_current_target() {
     for q in [
-        "Бью Фаргота топором",
-        "I swing the axe",
-        "I strike the wall with the axe",
-        "Мелдор, бью Фаргота топором",
-        "I hit Arrille with an axe",
+        "[Бью Фаргота топором]",
+        "[I swing the axe]",
+        "[I strike the wall with the axe]",
+        "[Мелдор, бью Фаргота топором]",
+        "[I hit Arrille with an axe]",
     ] {
         assert_eq!(control(q), "", "{q}");
     }
-    let attack = "I strike the smith with the axe.";
+    let attack = "[I strike the smith with the axe.]";
     assert_eq!(control_as(attack, Some("merchant")), "");
     for command in [
         control_as(attack, Some("Smith")),
-        control("I hit Meldor with the axe."),
-        control("Ударю тебя топором"),
-        control("Бью Мелдора топором"),
+        control("[I hit Meldor with the axe.]"),
+        control("[Ударю тебя топором]"),
+        control("[Бью Мелдора топором]"),
     ] {
         assert_eq!(command, "proposal.v1 123-1 strike 7-0");
     }

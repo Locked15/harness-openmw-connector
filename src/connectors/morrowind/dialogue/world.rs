@@ -38,75 +38,102 @@ pub(super) fn player_action(words: &str) -> bool {
     })
 }
 
+// Keep speech and physical input separate before normalization strips brackets.
+// Any malformed bracket anywhere consumes the whole line locally.
 fn classify(request: &Request) -> Option<Decision> {
-    if request.kind != Kind::Ask || request.actions.iter().any(|a| a.kind == "choice") {
+    if request.kind != Kind::Ask {
         return None;
     }
-    let q = locale::normalize(&request.query);
-    if super::route::quoted(&request.query) {
-        return None;
+    let raw = request.query.trim();
+    let choice = request.actions.iter().any(|a| a.kind == "choice");
+    let marked = raw.contains(['[', ']']);
+    if marked {
+        let body = raw.strip_prefix('[').and_then(|s| s.strip_suffix(']'));
+        if choice
+            || body.is_none_or(|s| {
+                s.trim().is_empty() || s.contains(['[', ']', '\n', '\r']) || super::route::quoted(s)
+            })
+        {
+            return Some(Decision::Say("world.syntax"));
+        }
     }
+    let q = locale::normalize(raw);
     let matches = |word: &str| locale::mentions(&q, &format!("world_intent.{word}"));
-    let bracketed = request.query.trim_start().starts_with('[');
     let strike = matches("strike");
     let throw = matches("throw");
     let take = matches("take");
     let moving = matches("move");
     let named = locale::keys("world_noun.").any(|k| locale::mentions(&q, k));
-    if locale::mentions(&q, "world_query.seen") {
-        return Some(Decision::Recall);
-    }
-    if locale::mentions(&q, "skeptic.report") {
+    let physical = take || throw || strike || moving;
+    if !marked {
+        if super::route::quoted(raw) {
+            return None;
+        }
+        if choice {
+            return player_action(&q).then_some(Decision::Say("world.words"));
+        }
+        if locale::mentions(&q, "world_query.seen") {
+            return Some(Decision::Recall);
+        }
+        if locale::mentions(&q, "skeptic.report") {
+            return None;
+        }
+        if named && locale::mentions(&q, "world_query.where") {
+            return Some(Decision::Locate);
+        }
+        if take && !named && !strike && !throw && !moving && locale::mentions(&q, "intent.travel") {
+            return None;
+        }
+        if matches("question") || raw.contains('?') {
+            return (named && physical).then_some(Decision::Say("world.uncertain"));
+        }
+        if locale::mentions(&q, "intent.negative") || matches("uncertain") {
+            return physical.then_some(Decision::Say("world.uncertain"));
+        }
+        if player_action(&q) {
+            return Some(Decision::Say("world.words"));
+        }
+        if physical {
+            return Some(Decision::Say("voice.refusal.need_details"));
+        }
+        if locale::terms("world_intent.insult").any(|phrase| q == phrase) {
+            return Some(Decision::Insult);
+        }
         return None;
     }
-    if named && locale::mentions(&q, "world_query.where") {
-        return Some(Decision::Locate);
-    }
-    if take
-        && !bracketed
-        && !named
-        && !strike
-        && !throw
-        && !moving
-        && locale::mentions(&q, "intent.travel")
+
+    if !player_action(&q)
+        || !physical
+        || raw.contains(['?', '？'])
+        || matches("question")
+        || matches("uncertain")
+        || locale::mentions(&q, "intent.negative")
+        || locale::mentions(&q, "skeptic.report")
+        || locale::mentions(&q, "skeptic.theft_report")
+        || matches("insult")
+        || [
+            "voice.command.follow",
+            "voice.command.stop",
+            "intent.travel",
+            "intent.barter",
+        ]
+        .iter()
+        .any(|key| locale::mentions(&q, key))
     {
-        return None;
-    }
-    if matches("question") || request.query.contains('?') {
-        return (bracketed || named && (take || moving || strike || throw))
-            .then_some(Decision::Say("world.uncertain"));
-    }
-    if locale::mentions(&q, "intent.negative") || matches("uncertain") {
-        return (bracketed || strike || throw || take || moving)
-            .then_some(Decision::Say("world.uncertain"));
-    }
-    if (strike || throw || take || moving) && !player_action(&q) {
-        return Some(Decision::Say("voice.refusal.need_details"));
+        return Some(Decision::Say("world.syntax"));
     }
     if [strike, throw, moving].into_iter().filter(|v| *v).count() > 1 {
         return Some(Decision::Say("world.unclear"));
     }
-    if strike {
-        return Some(Decision::Act(Verb::Strike));
-    }
-    if throw {
-        return Some(Decision::Act(Verb::Throw));
-    }
-    if moving {
-        return Some(Decision::Act(Verb::Move));
-    }
-    if take && locale::mentions(&q, "skeptic.theft_report") {
-        return Some(Decision::Say("voice.refusal.need_details"));
-    }
-    if take && (named || bracketed || !locale::mentions(&q, "intent.travel")) {
-        return Some(Decision::Act(Verb::Take));
-    }
-    // Disposition is a native effect. A quoted or third-person insult must
-    // never penalize the player just because a slur appears in a sentence.
-    if locale::terms("world_intent.insult").any(|phrase| q == phrase) {
-        return Some(Decision::Insult);
-    }
-    bracketed.then_some(Decision::Say("world.unclear"))
+    Some(Decision::Act(if strike {
+        Verb::Strike
+    } else if throw {
+        Verb::Throw
+    } else if moving {
+        Verb::Move
+    } else {
+        Verb::Take
+    }))
 }
 
 fn locate(request: &Request) -> std::result::Result<&environment::Item, &'static str> {
@@ -458,10 +485,10 @@ mod report_tests {
             );
         }
         for phrase in [
-            "Я краду стакан.",
-            "I steal the cup.",
+            "[Я краду стакан.]",
+            "[I steal the cup.]",
             "[I grab the cup]",
-            "Беру стакан",
+            "[Беру стакан]",
         ] {
             assert!(
                 matches!(

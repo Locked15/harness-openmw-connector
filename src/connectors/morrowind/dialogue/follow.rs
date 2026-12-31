@@ -23,7 +23,10 @@ pub(super) fn parse(line: &str) -> Option<[bool; 6]> {
 }
 
 pub(super) fn handle(dir: &Path, request: &Request, en: bool) -> std::io::Result<bool> {
-    if request.kind != Kind::Ask || request.actions.iter().any(|a| a.kind == "choice") {
+    if request.kind != Kind::Ask
+        || request.query.contains(['[', ']'])
+        || request.actions.iter().any(|a| a.kind == "choice")
+    {
         return Ok(false);
     }
     let input = request
@@ -87,7 +90,7 @@ pub(super) fn handle(dir: &Path, request: &Request, en: bool) -> std::io::Result
         // A report calls for questions or advice. Never confirm the allegation,
         // promise an intervention or infer consent to accompany the speaker.
         if !direct
-            && (super::world::player_action(&words)
+            && ((a.intent != Intent::Threat && super::world::player_action(&words))
                 || locale::mentions(&words, "world_query.seen")
                 || locale::mentions(&words, "world_query.where")
                 || locale::mentions(&words, "intent.topic")

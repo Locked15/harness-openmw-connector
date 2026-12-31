@@ -124,6 +124,7 @@ struct Client {
     mic_once: bool,
     live: bool,
     allow_follow: bool,
+    barter_dir: Option<PathBuf>,
     language: &'static str,
 }
 fn session() -> Channel {
@@ -295,6 +296,10 @@ impl Client {
             return self.cancel();
         }
         turn.mark(0);
+        if turn.question.contains(['[', ']']) {
+            self.cancel()?;
+            return self.status("spoken.speech_only");
+        }
         match actions::parse(&turn.question, &turn.candidates, turn.aim.as_deref()) {
             actions::Command::Dialogue => (),
             actions::Command::Ambiguous => {
@@ -322,6 +327,34 @@ impl Client {
         let Some((_, name, _)) = turn.candidates.iter().find(|c| c.0 == id) else {
             return self.cancel();
         };
+        use crate::dialogue::spoken::{self, Intent};
+        match spoken::intent(&turn.question, &id, name) {
+            Intent::SpeechOnly => {
+                self.cancel()?;
+                return self.status("spoken.speech_only");
+            }
+            Intent::Browse(product) => {
+                let Some(dir) = self
+                    .barter_dir
+                    .as_ref()
+                    .filter(|_| turn.aim.as_deref() == Some(&id) && self.aim == turn.aim)
+                else {
+                    self.cancel()?;
+                    return self.status("spoken.unavailable");
+                };
+                let offer = spoken::ticket(&id, product);
+                publish(&dir.join("barter.txt"), offer.as_bytes())?;
+                self.waiting = None;
+                self.turn = None;
+                self.status("")?;
+                self.send(
+                    "HarnessBarter",
+                    json!({"sessionId": self.channel.session_id(),"npcId":id}),
+                )?;
+                return Ok(());
+            }
+            Intent::Talk => {}
+        }
         let job = Job::Reply {
             id: id.clone(),
             name: name.clone(),
@@ -497,6 +530,31 @@ impl Client {
                 }
                 self.aim = next;
             }
+            "HarnessFreeLine"
+                if m.data["sessionId"] == self.channel.session_id()
+                    && self.player.is_some()
+                    && self.hold.is_none() =>
+            {
+                let Some(text) = m.data["hex"]
+                    .as_str()
+                    .and_then(|v| crate::dialogue::decode(v, 1024))
+                else {
+                    return Ok(());
+                };
+                if text.trim().is_empty() || text.chars().any(char::is_control) {
+                    return Ok(());
+                }
+                self.cancel()?;
+                if text.contains(['[', ']']) {
+                    return self.status("spoken.unsupported");
+                }
+                if let Some(target) = actor_id(&m.data["npcId"])
+                    && self.aim.as_ref() != Some(&target)
+                {
+                    return self.status("voice.status.missing");
+                }
+                return self.begin(Instant::now(), None, text);
+            }
             "HarnessPress" => self.press(&m.data)?,
             "HarnessHeld" => {
                 if let Some(h) = &mut self.hold
@@ -516,7 +574,7 @@ impl Client {
 pub fn run(args: &[String]) -> Result<()> {
     let [dir, log, profile, flags @ ..] = args else {
         return Err(
-            "run <mod-dir> <openmw.log> <profile.toml> [--live] [--mic|--mic-once|--pcm-once=N] [--allow-follow] [--en] [--world=<name>]"
+            "run <mod-dir> <openmw.log> <profile.toml> [--live] [--mic|--mic-once|--pcm-once=N] [--allow-follow] [--dialogue-dir=<dir>] [--en] [--world=<name>]"
                 .into(),
         );
     };
@@ -526,6 +584,8 @@ pub fn run(args: &[String]) -> Result<()> {
             "--live" | "--mic" | "--mic-once" | "--allow-follow" | "--en"
         ) && !f.starts_with("--world=")
             && !f.starts_with("--pcm-once=")
+            && !matches!(f.as_str(), "--ui=en" | "--ui=ru")
+            && !f.starts_with("--dialogue-dir=")
     }) {
         return Err("unknown run option".into());
     }
@@ -536,6 +596,17 @@ pub fn run(args: &[String]) -> Result<()> {
     }
     let microphone = enabled("--mic") || mic_once;
     let allow_follow = enabled("--allow-follow");
+    let mut trade_paths = flags
+        .iter()
+        .filter_map(|s| s.strip_prefix("--dialogue-dir="));
+    let barter_dir = trade_paths.next().map(PathBuf::from);
+    if trade_paths.next().is_some()
+        || barter_dir.as_ref().is_some_and(|p| {
+            !p.is_dir() || p.is_symlink() || p.file_name().is_none_or(|v| v != "Harness")
+        })
+    {
+        return Err("barter requires the dedicated game Harness directory".into());
+    }
     if microphone && !cfg!(feature = "microphone") {
         return Err("rebuild with --features microphone".into());
     }
@@ -562,7 +633,24 @@ pub fn run(args: &[String]) -> Result<()> {
         .truncate(false)
         .open(root.join(".harness.lock"))?;
     lock.try_lock()?;
+    let ui = if enabled("--ui=en") {
+        Some(true)
+    } else if enabled("--ui=ru") {
+        Some(false)
+    } else {
+        None
+    };
+    if ui.is_some() && (barter_dir.is_none() || enabled("--ui=en") && enabled("--ui=ru")) {
+        return Err("select one UI language with --dialogue-dir".into());
+    }
+    let mut menu = barter_dir
+        .as_ref()
+        .map(|dir| crate::dialogue::Connection::open(dir, profile, live, lang == "en", ui, None))
+        .transpose()?;
     let profile = Profile::parse(&fs::read_to_string(profile)?)?;
+    if sample_count.is_some() && barter_dir.is_some() {
+        return Err("PCM diagnostics cannot open services".into());
+    }
     if sample_count.is_some() && live && profile.models.voice != "disabled" {
         return Err("live PCM probe requires disabled speech synthesis".into());
     }
@@ -611,6 +699,7 @@ pub fn run(args: &[String]) -> Result<()> {
     let mut client = Client {
         root,
         allow_follow,
+        barter_dir,
         language: lang,
         channel: session(),
         worker: Worker::spawn(provider, lang),
@@ -635,13 +724,19 @@ pub fn run(args: &[String]) -> Result<()> {
     );
     let result = (|| -> Result<()> {
         client.flush()?;
+        if menu.is_some() {
+            println!("Dialogue ready. Ctrl+C to stop.");
+        }
         let mut events = vec![];
         while !stopping.load(Ordering::Acquire) {
+            if let Some(adapter) = menu.as_mut() {
+                adapter.poll()?;
+            }
             tail.poll(log, |e| events.push(e))?;
             for event in events.drain(..) {
                 client.event(event)?;
             }
-            if !client.connected && Instant::now() >= client.deadline {
+            if !client.connected && menu.is_none() && Instant::now() >= client.deadline {
                 return Err("OpenMW handshake timeout".into());
             }
             if client.hold.as_ref().is_some_and(Hold::expired)
