@@ -322,13 +322,11 @@ impl Client {
         &self,
         name: &str,
         question: &str,
-        previous: Option<(&str, &str)>,
+        history: &[(&str, &str)],
         language: &str,
     ) -> Result<String, Error> {
-        let body = chat_payload(&self.models, name, question, previous, language)?;
-        let answer = self.complete(&body)?;
-        speech_payload(&self.models, &answer).map_err(|_| Error::InvalidResponse)?;
-        Ok(answer)
+        let body = chat_payload(&self.models, name, question, history, language)?;
+        self.complete(&body)
     }
 
     pub(super) fn target_model(&self) -> &str {

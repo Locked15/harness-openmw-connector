@@ -2,6 +2,7 @@
 from pathlib import Path
 from subprocess import Popen, run, PIPE, STDOUT
 from tempfile import TemporaryDirectory
+import time
 
 with TemporaryDirectory() as tmp:
     mod = Path(tmp) / "Zdo"
@@ -25,3 +26,31 @@ with TemporaryDirectory() as tmp:
         finally:
             if client.poll() is None:
                 client.terminate()
+
+    # A truncated prefix must not become a spoken command or silently succeed.
+    result = run([*cmd, "--pcm-once=10"], input=b"short", capture_output=True, timeout=10)
+    assert result.returncode != 0 and b"Incomplete PCM probe" in result.stderr
+    assert b"turn=" not in result.stdout
+    assert not commands.read_text().startswith("session:h1-")
+
+    profile = Path(tmp) / "subtitles.toml"
+    profile.write_text(Path("profiles/offline.toml").read_text().replace("mock-voice", "disabled"))
+    cmd = [*cargo, "run", mod, log, profile, "--pcm-once=1600"]
+    with Popen(cmd, stdin=PIPE, stdout=PIPE, stderr=STDOUT) as client, \
+            Popen(["lua", "tests/lua_ptt.lua", "--client", commands, log, "--pcm-once"]) as game:
+        try:
+            for marker, data in [("ready", b"\x01\x00"*1600), ("first", "Аррилл, привет!\n".encode())]:
+                end = time.monotonic() + 8
+                while "[PROBE] " + marker not in log.read_text(errors="replace"):
+                    assert time.monotonic() < end and game.poll() is None, marker
+                    time.sleep(0.02)
+                client.stdin.write(data)
+                client.stdin.flush()
+            assert game.wait(timeout=10) == 0
+            result = client.communicate(b"/quit\n", timeout=5)[0]
+            assert client.returncode == 0 and result.count(b"audio_call=false") == 2, result
+            assert b"Speech unavailable" not in result
+        finally:
+            for process in (game, client):
+                if process.poll() is None:
+                    process.terminate()
