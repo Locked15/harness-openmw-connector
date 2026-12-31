@@ -54,6 +54,14 @@ fn invitation(job: &Job, text: &str) -> bool {
         return false;
     }
     if let Some(kind) = service(job) {
+        // The native list is about to open. Asking for a destination again
+        // contradicts an explicit route request, even when the fare is unknown.
+        if kind == "travel" && job.request.kind == Kind::Ask {
+            return locale::mentions(&words, "guard.invite")
+                && locale::mentions(&words, "guard.fare")
+                && !locale::mentions(&words, "guard.repeat_destination")
+                && !locale::mentions(&words, "guard.travel_claim");
+        }
         return locale::mentions(&words, "guard.invite")
             && !(kind == "travel" && locale::mentions(&words, "guard.travel_claim"));
     }
@@ -183,7 +191,7 @@ pub(super) fn render(provider: &Provider, job: &Job, budget: &mut Budget) -> Ans
     };
     let invitation = match service(job) {
         Some("travel") => {
-            "You offer travel. The destination, fares and schedules are UNKNOWN. Ask exactly one warm, short question about where the visitor wants to go or whether they wish to see the fares. Do not name any location, confirm or deny a route, quote a price, give times, mention a caravan or refuse service. No statements or numbers."
+            "The traveler has asked for passage. The fare list is opening. Ask one short, warm question inviting them to check the fares. Never ask where they are headed or ask them to pick a destination again. Never name locations, confirm or deny a route, quote prices, give times or refuse service. No statements or numbers."
         }
         Some(_) => {
             "Ask one warm, short question inviting the player to explore this service. Do not confirm, deny or describe any outcome. No refusals, numbers, prices or schedules."
@@ -295,12 +303,21 @@ mod tests {
                 assert!(!valid(&job, text), "{kind} {text}");
             }
             for text in [
-                "Куда держишь путь, путник?",
                 "Хочешь узнать расценки?",
-                "Where are you headed, traveler?",
                 "Would you like to see the fares?",
             ] {
                 assert!(valid(&job, text), "{kind} {text}");
+            }
+            if kind == "ask" {
+                for text in [
+                    "Куда держишь путь, путник?",
+                    "Желаете узнать стоимость проезда или сразу скажете, куда держите путь?",
+                    "Where are you headed, traveler?",
+                    "Would you like to hear the fares or tell me where you are headed?",
+                ] {
+                    assert!(!valid(&job, text), "{text}");
+                }
+                assert!(valid(&job, &fallback(&job)));
             }
         }
     }

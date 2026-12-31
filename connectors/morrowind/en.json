@@ -90,6 +90,8 @@
   "line.click_topic": "So you're asking about {label}?",
   "line.click": "What would you like to know?",
   "line.travel": "Would you like to see the routes and fares?",
+  "guard.fare": ["fare", "fares", "cost", "costs", "price", "prices", "rates", "how much"],
+  "guard.repeat_destination": ["where", "which route", "what route", "which way", "destination", "headed", "bound for", "or"],
   "line.barter": "Would you like to see my wares?",
   "line.training": "Which skill would you like to hone?",
   "line.persuasion": "What would you like to tell me?",
