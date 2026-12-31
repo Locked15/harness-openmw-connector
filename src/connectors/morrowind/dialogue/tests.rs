@@ -662,3 +662,79 @@ fn direct_insult_can_offer_persuasion_but_cannot_select_taunt() {
         assert_eq!(reply.lines().nth(1), Some(expected));
     }
 }
+
+#[test]
+fn isolated_transactions_are_monotonic_and_never_switch_sessions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let profile = root.join("offline.toml");
+    fs::write(&profile, crate::replay::PROFILE).unwrap();
+    let mailbox = root.join("request.txt");
+    let request = |id: &str| sample(id, "ask", "Travel", &[("travel", "Travel")]);
+    fs::write(&mailbox, request("80")).unwrap();
+    let mut conn =
+        Connection::open(root, profile.to_str().unwrap(), false, true, None, None).unwrap();
+    conn.adapter.library = true;
+    let mut memory = Memory::open(":memory:").unwrap();
+    let mut stamp = String::new();
+    let mut transport = transactions::Transport::prepare(root).unwrap();
+    assert_eq!(
+        fs::read(root.join("features.v2")).unwrap(),
+        b"transactions-v2\n"
+    );
+    let mut tick = || transport.poll(&mut conn, &mut memory, &mut stamp).unwrap();
+    tick();
+    let token = "a".repeat(32);
+    let active = root.join("session.active");
+    let base = root.join(format!("transactions-{token}"));
+    let other = root.join(format!("transactions-{}", "b".repeat(32)));
+    fs::write(&active, &token).unwrap();
+    let put = |base: &Path, id: &str, body: &str| {
+        let path = base.join(id);
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.join("request.txt"), request(body)).unwrap();
+        path.join("response.txt")
+    };
+    let foreign = put(&other, "500", "500");
+    let latest = put(&base, "10", "10");
+    let old = put(&base, "9", "9");
+    put(&base, "099", "099");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(other.join("500"), base.join("600")).unwrap();
+    let wait = |tick: &mut dyn FnMut(), path: &Path| {
+        let start = Instant::now();
+        while !path.exists() {
+            tick();
+            assert!(start.elapsed() < Duration::from_secs(2));
+            thread::sleep(Duration::from_millis(1));
+        }
+    };
+    wait(&mut tick, &latest);
+    assert!(snapshot(&latest).unwrap().starts_with("10\n0\n"));
+    fs::remove_dir_all(base.join("10")).unwrap();
+    fs::write(&mailbox, request("81")).unwrap();
+    tick();
+    let replay = put(&base, "10", "10");
+    tick();
+    let occupied = put(&base, "11", "11");
+    fs::write(&occupied, "prior").unwrap();
+    tick();
+    assert_eq!(snapshot(&occupied).unwrap(), "prior");
+    let mismatch = put(&base, "12", "13");
+    tick();
+    put(&base, "13", "13");
+    tick();
+    fs::remove_dir_all(base.join("13")).unwrap();
+    tick();
+    let next = put(&base, "14", "14");
+    wait(&mut tick, &next);
+    fs::write(&active, "b".repeat(32)).unwrap();
+    for _ in 0..10 {
+        tick();
+    }
+    for path in [old, foreign, replay, mismatch, root.join("response.txt")] {
+        assert!(!path.exists())
+    }
+    fs::write(root.join("features.v2"), "invalid").unwrap();
+    assert!(transactions::Transport::prepare(root).is_err());
+}

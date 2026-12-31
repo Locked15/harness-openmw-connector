@@ -2,6 +2,7 @@
 mod language;
 mod lines;
 mod settings;
+mod transactions;
 use settings::Settings;
 mod locale;
 pub use locale::{npc_name, ui_text};
@@ -315,6 +316,11 @@ fn respond_control(
     text: &str,
     control: &str,
 ) -> io::Result<()> {
+    let output = encode_response(id, index, text, control);
+    publish(&dir.join("response.txt"), output.as_bytes())
+}
+
+fn encode_response(id: &str, index: Option<usize>, text: &str, control: &str) -> String {
     use std::fmt::Write;
     let mut output = format!("{}\n{}\n", id, index.map_or(-1, |i| i as i32));
     for byte in text.as_bytes() {
@@ -324,7 +330,7 @@ fn respond_control(
     if !control.is_empty() {
         writeln!(output, "{control}").unwrap();
     }
-    publish(&dir.join("response.txt"), output.as_bytes())
+    output
 }
 
 struct Job {
@@ -527,8 +533,18 @@ impl Adapter {
         if !self.library {
             self.world.poll(dir, self.english, memory)?;
         }
+        let body = snapshot(&dir.join("request.txt"))?;
+        self.poll_snapshot(dir, memory, body, send)
+    }
+
+    fn poll_snapshot(
+        &mut self,
+        dir: &Path,
+        memory: &mut Memory,
+        body: String,
+        send: impl FnOnce(&Path, &str, Option<usize>, &str) -> io::Result<()>,
+    ) -> Result<()> {
         let input = dir.join("request.txt");
-        let body = snapshot(&input)?;
         let Some(id) = body.lines().next().filter(|s| valid_id(s)) else {
             self.pending = None;
             return Ok(());
@@ -553,7 +569,7 @@ impl Adapter {
                 (body.as_str(), None)
             };
             let Some(mut request) = Request::parse(request_body) else {
-                respond(dir, id, None, "")?;
+                send(dir, id, None, "")?;
                 return Ok(());
             };
             if self.library {
@@ -720,10 +736,11 @@ pub(crate) fn serve_library(
     connection.adapter.library = true;
     let mut memory = Memory::open(":memory:")?;
     let mut stamp = snapshot(&dir.join("reset.txt"))?;
+    let mut transport = transactions::Transport::prepare(dir)?;
     ready();
     let mut failures = 0;
     while running() == 1 {
-        match connection.standalone(&mut memory, &mut stamp) {
+        match transport.poll(&mut connection, &mut memory, &mut stamp) {
             Ok(()) => {
                 failures = 0;
                 thread::sleep(INTERVAL);
