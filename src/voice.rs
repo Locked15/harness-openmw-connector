@@ -115,7 +115,8 @@ impl Client {
         }
         Ok(())
     }
-    fn status(&mut self, text: &str) -> Result<()> {
+    fn status(&mut self, key: &str) -> Result<()> {
+        let text = crate::dialogue::voice_text(self.language == "en", key);
         self.send("HarnessStatus", json!({"text":text}))?;
         Ok(())
     }
@@ -152,18 +153,18 @@ impl Client {
         }
         self.cancel()?;
         if self.live && !self.microphone {
-            return self.status("Текстовый режим");
+            return self.status("voice.status.text");
         }
         let device = if self.microphone {
             if !crate::audio::game_active() {
                 eprintln!("OpenMW foreground check failed");
-                return self.status("Требуется активное окно OpenMW");
+                return self.status("voice.status.focus");
             }
             match Capture::start() {
                 Ok(c) => Some(c),
                 Err(message) => {
                     eprintln!("{message}");
-                    return self.status("Микрофон недоступен");
+                    return self.status("voice.status.microphone");
                 }
             }
         } else {
@@ -178,9 +179,9 @@ impl Client {
             pulse: now,
         });
         self.status(if self.microphone {
-            "Слушаю…"
+            "voice.status.listening"
         } else {
-            "Проба без микрофона"
+            "voice.status.synthetic"
         })
     }
     fn release(&mut self) -> Result<()> {
@@ -233,7 +234,7 @@ impl Client {
             clip: None,
             stages: [0; 5],
         });
-        self.status("Определяю собеседника…")?;
+        self.status("voice.status.target")?;
         let req = self.request_snapshot()?;
         self.waiting = Some(Waiting::List(req));
         Ok(())
@@ -265,7 +266,7 @@ impl Client {
             actions::Command::Dialogue => (),
             actions::Command::Ambiguous => {
                 self.cancel()?;
-                return self.status("Назови одного собеседника или наведи прицел");
+                return self.status("voice.status.ambiguous");
             }
             actions::Command::Request(intent, id) => return self.request_action(intent, id),
         }
@@ -296,7 +297,7 @@ impl Client {
         };
         turn.npc = id;
         turn.mark(1);
-        self.status("Обдумываю ответ…")?;
+        self.status("voice.status.thinking")?;
         self.submit(job)
     }
     fn model(
@@ -311,7 +312,7 @@ impl Client {
             Err(e) => {
                 eprintln!("Turn {id} failed ({e})");
                 self.cancel()?;
-                self.status("Ответ недоступен")
+                self.status("voice.status.unavailable")
             }
             Ok(Output::Words(words)) => {
                 turn.question = words;
@@ -378,20 +379,25 @@ impl Client {
                         .is_some_and(|aim| !candidates.iter().any(|a| a.0 == *aim))
                 {
                     self.cancel()?;
-                    return self.status("Собеседник не найден");
+                    return self.status("voice.status.missing");
                 }
                 turn.candidates = candidates;
                 if let Some(pcm) = turn.pcm.take() {
-                    self.status("Распознаю…")?;
+                    self.status("voice.status.transcribing")?;
                     self.submit(Job::Transcribe(pcm))
                 } else {
                     self.resolve()
                 }
             }
-            (Some(Waiting::ActionCheck(id, intent)), "GetCharactersWhoHear")
+            (Some(Waiting::ActionCheck(id, Intent::Follow)), "HarnessSnapshot")
                 if Some(*id) == m.response_to =>
             {
-                self.dispatch_action(*id, *intent, snapshot(&m.data))
+                self.dispatch_action(*id, Intent::Follow, &m.data)
+            }
+            (Some(Waiting::ActionCheck(id, Intent::Stop)), "GetCharactersWhoHear")
+                if Some(*id) == m.response_to =>
+            {
+                self.dispatch_action(*id, Intent::Stop, &m.data)
             }
             (Some(Waiting::ActionResult(id, intent, epoch)), "HarnessActionResult")
                 if Some(*id) == m.response_to =>
@@ -584,7 +590,16 @@ pub fn run(args: &[String]) -> Result<()> {
                 || client.waiting.is_some() && Instant::now() >= client.deadline
             {
                 eprintln!("Turn timed out");
-                client.cancel()?;
+                if matches!(
+                    client.waiting,
+                    Some(Waiting::ActionCheck(_, Intent::Follow))
+                ) {
+                    // This is a refusal, never an action retry. Speech still
+                    // requires the normal final check for a present listener.
+                    client.refuse_follow("missing_facts")?;
+                } else {
+                    client.cancel()?;
+                }
             }
             if let Ok(line) = input.try_recv() {
                 if client.connected && client.player.is_some() {

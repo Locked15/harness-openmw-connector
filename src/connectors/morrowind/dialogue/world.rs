@@ -1,0 +1,475 @@
+//! Only player input can propose an action. A separate native confirmation authorizes it.
+use super::{Kind, Request, locale, respond_control, snapshot};
+use crate::{
+    connectors::morrowind::environment::{self, Intent, Plan, Receipt, Snapshot, Status, Verb},
+    memory::Memory,
+    replay::Result,
+    services::social::{Content, EventV1, Social, Version},
+};
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
+
+enum Decision {
+    Say(&'static str),
+    Insult,
+    Recall,
+    Locate,
+    Act(Verb),
+}
+
+// Mentioning a verb anywhere in a warning is not an instruction. Require a
+// direct step at the start, even in bracketed descriptions of the scene.
+pub(super) fn player_action(words: &str) -> bool {
+    let action = locale::terms("world_intent.player")
+        .find_map(|s| words.strip_prefix(s)?.strip_prefix(' '))
+        .unwrap_or(words);
+    ["take", "move", "throw", "strike"].iter().any(|kind| {
+        locale::terms(&format!("world_intent.{kind}")).any(|term| {
+            if let Some(stem) = term.strip_suffix('*') {
+                action.starts_with(stem)
+            } else {
+                action
+                    .strip_prefix(term)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+            }
+        })
+    })
+}
+
+fn classify(request: &Request) -> Option<Decision> {
+    if request.kind != Kind::Ask || request.actions.iter().any(|a| a.kind == "choice") {
+        return None;
+    }
+    let q = locale::normalize(&request.query);
+    if super::route::quoted(&request.query) {
+        return None;
+    }
+    let matches = |word: &str| locale::mentions(&q, &format!("world_intent.{word}"));
+    let bracketed = request.query.trim_start().starts_with('[');
+    let strike = matches("strike");
+    let throw = matches("throw");
+    let take = matches("take");
+    let moving = matches("move");
+    let named = locale::keys("world_noun.").any(|k| locale::mentions(&q, k));
+    if locale::mentions(&q, "world_query.seen") {
+        return Some(Decision::Recall);
+    }
+    if locale::mentions(&q, "skeptic.report") {
+        return None;
+    }
+    if named && locale::mentions(&q, "world_query.where") {
+        return Some(Decision::Locate);
+    }
+    if take
+        && !bracketed
+        && !named
+        && !strike
+        && !throw
+        && !moving
+        && locale::mentions(&q, "intent.travel")
+    {
+        return None;
+    }
+    if matches("question") || request.query.contains('?') {
+        return (bracketed || named && (take || moving || strike || throw))
+            .then_some(Decision::Say("world.uncertain"));
+    }
+    if locale::mentions(&q, "intent.negative") || matches("uncertain") {
+        return (bracketed || strike || throw || take || moving)
+            .then_some(Decision::Say("world.uncertain"));
+    }
+    if (strike || throw || take || moving) && !player_action(&q) {
+        return Some(Decision::Say("voice.refusal.need_details"));
+    }
+    if [strike, throw, moving].into_iter().filter(|v| *v).count() > 1 {
+        return Some(Decision::Say("world.unclear"));
+    }
+    if strike {
+        return Some(Decision::Act(Verb::Strike));
+    }
+    if throw {
+        return Some(Decision::Act(Verb::Throw));
+    }
+    if moving {
+        return Some(Decision::Act(Verb::Move));
+    }
+    if take && locale::mentions(&q, "skeptic.theft_report") {
+        return Some(Decision::Say("voice.refusal.need_details"));
+    }
+    if take && (named || bracketed || !locale::mentions(&q, "intent.travel")) {
+        return Some(Decision::Act(Verb::Take));
+    }
+    // Disposition is a native effect. A quoted or third-person insult must
+    // never penalize the player just because a slur appears in a sentence.
+    if locale::terms("world_intent.insult").any(|phrase| q == phrase) {
+        return Some(Decision::Insult);
+    }
+    bracketed.then_some(Decision::Say("world.unclear"))
+}
+
+fn locate(request: &Request) -> std::result::Result<&environment::Item, &'static str> {
+    let q = locale::normalize(&request.query);
+    let noun = locale::keys("world_noun.")
+        .filter(|k| locale::mentions(&q, k))
+        .collect::<Vec<_>>();
+    if noun.len() > 1 {
+        return Err("world.unclear");
+    }
+    let missing = if noun.first() == Some(&"world_noun.axe") {
+        "world.missing_axe"
+    } else {
+        "world.missing"
+    };
+    let scene = request.scene.as_ref().ok_or("world.denied")?;
+    let mut candidates = scene
+        .items
+        .iter()
+        .filter(|item| {
+            let name = locale::normalize(&item.name);
+            let id = locale::normalize(&item.record_id);
+            (!name.is_empty() && format!(" {q} ").contains(&format!(" {name} ")))
+                || noun
+                    .iter()
+                    .any(|key| locale::mentions(&name, key) || locale::mentions(&id, key))
+        })
+        .collect::<Vec<_>>();
+    if candidates.len() > 1 {
+        let exact: Vec<_> = candidates
+            .iter()
+            .copied()
+            .filter(|i| {
+                !i.name.is_empty()
+                    && format!(" {q} ").contains(&format!(" {} ", locale::normalize(&i.name)))
+            })
+            .collect();
+        if exact.len() != 1 {
+            return Err("world.duplicate");
+        }
+        candidates = exact;
+    }
+    let item = candidates.first().ok_or(missing)?;
+    if item.name.contains(['#', '\n', '\r']) || item.name.trim().is_empty() {
+        return Err("world.denied");
+    }
+    Ok(*item)
+}
+
+// A throw or strike in the dialogue adapter can only target the current NPC.
+// The open window alone is not evidence that the player meant to hit them.
+fn addressed_target(request: &Request, scene: &Snapshot) -> bool {
+    let words = locale::normalize(&request.query);
+    let actor = scene.target.record_id.to_lowercase().replace(' ', "_");
+    if locale::mentions(&words, "skeptic.other_target") {
+        return false;
+    }
+    let named = |id: &str| {
+        super::mentions_npc(id, "", &words)
+            || locale::mentions(&words, &format!("alias.{id}"))
+            || locale::mentions(&words, &format!("skeptic.target.{id}"))
+    };
+    if locale::keys("name.")
+        .filter_map(|k| k.strip_prefix("name."))
+        .any(|id| id != actor && named(id))
+    {
+        return false;
+    }
+    if locale::mentions(&words, "skeptic.smith") {
+        return request.profession.as_deref().map_or_else(
+            || locale::terms("skeptic.smith_records").any(|id| id == actor),
+            |id| id.eq_ignore_ascii_case("smith"),
+        );
+    }
+    named(&actor)
+        || super::mentions_npc(&actor, &request.npc, &words)
+        || locale::mentions(&words, "skeptic.direct_target")
+}
+
+fn resolve(request: &Request, verb: Verb) -> std::result::Result<(Plan, String), &'static str> {
+    let item = locate(request)?;
+    let scene = request.scene.as_ref().ok_or("world.denied")?;
+    if matches!(verb, Verb::Throw | Verb::Strike) && !addressed_target(request, scene) {
+        return Err("world.target_unclear");
+    }
+    let intent = Intent {
+        uid: item.uid.clone(),
+        verb,
+    };
+    let plan = environment::plan(scene, intent).map_err(|_| "world.denied")?;
+    Ok((plan, item.name.clone()))
+}
+
+struct Offer {
+    request: String,
+    started: Instant,
+    scene: Snapshot,
+    plan: Plan,
+    issued: bool,
+}
+#[derive(Default)]
+pub(super) struct World {
+    offer: Option<Offer>,
+    memory: Option<Memory>,
+    start: Option<Instant>,
+}
+
+impl World {
+    fn time(&mut self) -> u64 {
+        self.start
+            .get_or_insert_with(Instant::now)
+            .elapsed()
+            .as_millis() as u64
+    }
+    pub(super) fn social(&mut self) -> Result<Social<'_>> {
+        if self.memory.is_none() {
+            self.memory = Some(Memory::open(":memory:")?)
+        }
+        Ok(Social::new(self.memory.as_mut().unwrap(), "session"))
+    }
+
+    pub(super) fn observe(&mut self, r: &Request) -> Result<i16> {
+        let Some(state) = &r.state else { return Ok(0) };
+        if r.kind != Kind::Ask {
+            return Ok(0);
+        }
+        let actor = r
+            .scene
+            .as_ref()
+            .map(|s| &s.target.uid)
+            .unwrap_or(&state.actor);
+        let now = self.time();
+        let mut social = self.social()?;
+        let authority = locale::mentions(&locale::normalize(&r.query), "social_intent.authority")
+            .then(|| "unspecified".to_string());
+        social.record(EventV1 {
+            version: Version::V1,
+            branch: "session".into(),
+            key: r.id.clone(),
+            time_ms: now,
+            witnesses: vec![actor.clone()],
+            content: Content::Said {
+                speaker: "player".into(),
+                text: r.query.clone(),
+                authority,
+            },
+        })?;
+        Ok(social.trust(actor, "player")?)
+    }
+    fn recall(&mut self, r: &Request) -> Result<&'static str> {
+        use crate::services::social::Perception;
+        let Some(scene) = r.scene.as_ref() else {
+            return Ok("world.unknown");
+        };
+        let observations = self.social()?.observations(&scene.target.uid)?;
+        let mut incident = None;
+        let mut answer = "world.unknown";
+        for o in observations.iter().rev() {
+            if !matches!(o.perception, Perception::Direct { .. }) {
+                continue;
+            }
+            let Content::World { source, fact, .. } = &o.content else {
+                continue;
+            };
+            if source != "openmw" || !o.event.key.starts_with("environment.") {
+                continue;
+            }
+            let Some((id, _)) = o.event.key.rsplit_once('.') else {
+                continue;
+            };
+            if *incident.get_or_insert(id) != id {
+                break;
+            }
+            let fact: serde_json::Value = serde_json::from_str(fact)?;
+            match fact["kind"].as_str() {
+                Some("impact") => return Ok("world.saw_impact"),
+                Some("item_handled") => answer = "world.saw_handling",
+                Some("noise") if answer == "world.unknown" => answer = "world.heard",
+                _ => {}
+            }
+        }
+        Ok(answer)
+    }
+
+    pub(super) fn receive(&mut self, r: &mut Request, dir: &Path, en: bool) -> Result<bool> {
+        if self.offer.as_ref().is_some_and(|o| !o.issued) {
+            self.offer = None;
+        }
+        let Some(decision) = classify(r) else {
+            return Ok(false);
+        };
+        let line = |key| locale::text(en, key);
+        let reply =
+            |message: &str, control: &str| respond_control(dir, &r.id, None, message, control);
+        match decision {
+            Decision::Recall => reply(line(self.recall(r)?), "")?,
+            Decision::Locate => {
+                let key = match locate(r) {
+                    Ok(item)
+                        if !item.owner.is_empty()
+                            && r.scene.as_ref().is_some_and(|s| {
+                                s.target.record_id.eq_ignore_ascii_case(&item.owner)
+                            }) =>
+                    {
+                        "world.owned"
+                    }
+                    Ok(item) if !item.allowed => "world.other_owner",
+                    Ok(_) => "world.nearby",
+                    Err("world.duplicate") => "world.duplicate",
+                    Err(_) => "world.not_visible",
+                };
+                reply(line(key), "")?
+            }
+            Decision::Say(key) => reply(line(key), "")?,
+            Decision::Insult => reply(
+                line("world.insult"),
+                if r.state.is_some() { "insult.v1" } else { "" },
+            )?,
+            Decision::Act(verb) => {
+                if self.offer.is_some() {
+                    reply(line("world.denied"), "")?;
+                    return Ok(true);
+                }
+                match resolve(r, verb) {
+                    Err(reason) => reply(line(reason), "")?,
+                    Ok((plan, name)) => {
+                        let input = plan.call().input;
+                        let mut prompt = format!(
+                            "{} · {name}",
+                            locale::text(en, &format!("environment.{}", verb.as_str()))
+                        );
+                        if input["theft"] == true {
+                            prompt.push(' ');
+                            prompt.push_str(line("world.theft"));
+                        }
+                        if matches!(verb, Verb::Strike | Verb::Throw) {
+                            prompt.push_str(&format!(" → {}. {}", r.npc, line("world.harm")));
+                        }
+                        let request = snapshot(&dir.join("request.txt"))?;
+                        if request.lines().next() != Some(r.id.as_str()) {
+                            return Ok(true);
+                        }
+                        let scene = r.scene.take().unwrap();
+                        let control = format!(
+                            "proposal.v1 {} {} {}",
+                            r.id,
+                            verb.as_str(),
+                            input["uid"].as_str().unwrap()
+                        );
+                        reply(&prompt, &control)?;
+                        self.offer = Some(Offer {
+                            request,
+                            started: Instant::now(),
+                            scene,
+                            plan,
+                            issued: false,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+    pub(super) fn poll(&mut self, dir: &Path, en: bool) -> Result<()> {
+        let Some(offer) = &mut self.offer else {
+            return Ok(());
+        };
+        if offer.started.elapsed() >= Duration::from_secs(15) {
+            self.offer = None;
+            return Ok(());
+        }
+        if !offer.issued {
+            if snapshot(&dir.join("approve.txt"))?.trim() != offer.scene.id {
+                return Ok(());
+            }
+            if snapshot(&dir.join("request.txt"))? != offer.request {
+                self.offer = None;
+                return Ok(());
+            }
+            let mut scope = offer.plan.scope();
+            scope.approve(&offer.plan.call());
+            let command = offer.plan.issue(&offer.scene, &scope)?;
+            offer.issued = true;
+            respond_control(dir, &offer.scene.id, None, "", &command)?;
+            return Ok(());
+        }
+        let Ok(report) = Receipt::parse(&snapshot(&dir.join("world-result.txt"))?) else {
+            return Ok(());
+        };
+        if report.id != offer.scene.id {
+            return Ok(());
+        }
+        let result = offer.plan.verify(&report);
+        self.offer = None;
+        let key = match result {
+            Ok(confirmed) => {
+                let now = self.time();
+                confirmed.record(&mut self.social()?, "session", now)?;
+                println!(
+                    "world verified status={:?} theft={} damage={} killed={}",
+                    confirmed.status, confirmed.theft, confirmed.damage, confirmed.killed
+                );
+                match confirmed.status {
+                    Status::Taken if report.verb == Verb::Strike => "world.partial",
+                    Status::Taken => "world.taken",
+                    Status::Moved => "world.moved",
+                    Status::Hit if confirmed.killed => "world.dead",
+                    Status::Hit => "world.hit",
+                    Status::Miss => "world.miss",
+                    Status::Denied => "world.denied",
+                }
+            }
+            Err(crate::services::tools::Error::Denied) => "world.denied",
+            Err(_) => "world.unverified",
+        };
+        use std::fmt::Write;
+        let mut feedback = format!("{}\n", report.id);
+        for b in locale::text(en, key).as_bytes() {
+            write!(feedback, "{b:02x}").unwrap();
+        }
+        feedback.push('\n');
+        crate::ipc::publish(&dir.join("world-feedback.txt"), feedback.as_bytes())?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod report_tests {
+    use super::super::tests::request;
+    use super::*;
+
+    #[test]
+    fn reported_theft_and_violence_are_not_player_commands() {
+        for phrase in [
+            "A thief is stealing your cup.",
+            "A burglar steals the cup.",
+            "[A thief is stealing your cup]",
+            "The guard grabs the axe and strikes the smith.",
+            "Вор смог украсть стакан.",
+            "Разбойник ударил кузнеца топором.",
+            "Я видел, как вор пытался украсть стакан.",
+        ] {
+            assert!(
+                !matches!(
+                    classify(&request("ask", phrase, &[])),
+                    Some(Decision::Act(_))
+                ),
+                "{phrase}"
+            );
+        }
+        for phrase in [
+            "Я краду стакан.",
+            "I steal the cup.",
+            "[I grab the cup]",
+            "Беру стакан",
+        ] {
+            assert!(
+                matches!(
+                    classify(&request("ask", phrase, &[])),
+                    Some(Decision::Act(Verb::Take))
+                ),
+                "{phrase}"
+            );
+        }
+    }
+}

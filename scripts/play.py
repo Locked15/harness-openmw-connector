@@ -9,7 +9,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 LAB = Path.home() / "Applications/HarnessLab"
 DRIVE = LAB / "Bottle/drive_c"
-LOG = DRIVE / "Profile/openmw.log"
+LOG = DRIVE / "Profile52/openmw.log"
 
 
 def stamp():
@@ -30,7 +30,7 @@ def wait_scene(game, old):
             if "Loading cell Seyda Neen, Arrille's Tradehouse" in text and "StartSessionAck" in text:
                 return
         time.sleep(0.2)
-    raise RuntimeError("No current handshake. Check Profile/openmw.log.")
+    raise RuntimeError("No current handshake. Check Profile52/openmw.log.")
 
 
 def start(microphone):
@@ -48,7 +48,7 @@ def start(microphone):
     game = subprocess.Popen(["sh", "scripts/lab.sh", "arrille"], cwd=ROOT,
                             stdin=subprocess.DEVNULL, start_new_session=True)
     wait_scene(game, old)
-    cmd = [ROOT / "target/debug/harness", "run", DRIVE / "Zdo", LOG, ROOT / "profiles/offline.toml"]
+    cmd = [ROOT / "target/debug/harness", "run", DRIVE / "Zdo52", LOG, ROOT / "profiles/offline.toml"]
     if microphone:
         cmd.append("--mic-once")
     # Keep terminal input and Ctrl+C on the client. Never terminate the game or Steam.

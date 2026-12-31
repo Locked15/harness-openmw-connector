@@ -40,23 +40,10 @@ pub enum Choice {
     Reject,
 }
 
-fn mentions(words: &str, name: &str) -> bool {
-    let clean = |s: &str| {
-        s.to_lowercase()
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ")
-    };
-    let name = clean(name);
-    !name.is_empty() && format!(" {} ", clean(words)).contains(&format!(" {name} "))
-}
 pub fn choose(people: &[Candidate], words: &str, aim: Option<&str>, last: Option<&str>) -> Choice {
-    let mut named = people.iter().filter(|(id, name, _)| {
-        mentions(words, name)
-            || (id.eq_ignore_ascii_case("arrille")
-                && (mentions(words, "Аррилл") || mentions(words, "Арилл")))
-    });
+    let mut named = people
+        .iter()
+        .filter(|(id, name, _)| crate::dialogue::mentions_npc(id, name, words));
     if let Some((id, _, _)) = named.next() {
         if named.next().is_some() {
             return Choice::Reject;
@@ -85,6 +72,31 @@ pub fn choose(people: &[Candidate], words: &str, aim: Option<&str>, last: Option
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn localized_names_keep_priority_and_require_unique_matches() {
+        let mut people = vec![
+            ("darvame hleran".into(), "Darvame Hleran".into(), 2.0),
+            ("meldor".into(), "Meldor".into(), 1.0),
+        ];
+        assert!(
+            matches!(choose(&people,"Дарваме Хлеран, куда едем?",Some("meldor"),Some("meldor")),
+                         Choice::Chosen(id) if id=="darvame hleran")
+        );
+        assert!(matches!(
+            choose(&people, "Мелдор и Darvame Hleran", Some("meldor"), None),
+            Choice::Reject
+        ));
+        assert!(matches!(
+            choose(&people, "Мелдоров", None, None),
+            Choice::Ask
+        ));
+        people.push(("other".into(), "Мелдор".into(), 3.0));
+        assert!(matches!(
+            choose(&people, "Мелдор", Some("meldor"), None),
+            Choice::Reject
+        ));
+    }
+
     #[test]
     fn russian_alias_overrides_aim_and_ambiguity_fails_closed() {
         let people = vec![

@@ -214,10 +214,10 @@ local function refreshActors()
     end
 end
 
-local function actionResult(id, npcId, err, moving, displacement)
+local function actionResult(id, npcId, err, moving, displacement, evidence)
     respond('HarnessActionResult', id, {
         npcId = npcId, sessionId = harnessSession, error = err,
-        followsPlayer = moving or false, displacementMeters = displacement or 0,
+        followsPlayer = moving or false, displacementMeters = displacement, stopEvidence = evidence,
     })
 end
 
@@ -234,14 +234,94 @@ local function eligible(npc, cell)
     return (a.x-b.x)^2 + (a.y-b.y)^2 + (a.z-b.z)^2 < (15*70)^2
 end
 
-local function clearFollower(reason)
+local function clearFollower(reason, displacement)
     local f = follower
     follower = nil
     if not f then return end
-    if f.pending and reason then actionResult(f.pending, f.npcId, reason) end
+    if f.pending and reason then actionResult(f.pending, f.npcId, reason, false, displacement) end
     if f.npc:isValid() then
         f.npc:sendEvent('HarnessEndFollow', {sessionId = harnessSession, owner = f.owner})
     end
+end
+
+-- Query only the chosen actor. A shop, guard post or transport service
+-- takes priority over an optional request to leave the current location.
+local dutyClasses = {
+    guard=true, ordinator=true, merchant=true, trader=true, smith=true,
+    publican=true, caravaner=true, gondolier=true, shipmaster=true,
+    apothecary=true, drillmaster=true, ['guild guide']=true, ['master-at-arms']=true,
+}
+
+local function onDuty(npc)
+    local record = types.NPC.record(npc)
+    local class = record.class:lower()
+    if class == '' then error('missing NPC class') end
+    if dutyClasses[class] or class:match(' guard$') or class:match(' service$') then return true end
+    -- Barter is the engine's aggregate of all item service bits.
+    local services = record.servicesOffered
+    for _, key in ipairs({'Barter','Travel','Spells','Spellmaking','Enchanting','Training','Repair'}) do
+        local offered = services[key]
+        if type(offered) ~= 'boolean' then error('missing NPC service') end
+        if offered then return true end
+    end
+    return false
+end
+
+local function integer(value)
+    if type(value) ~= 'number' or not (value >= -32768 and value <= 32767) then
+        error('invalid stat')
+    end
+    return (math.modf(value))
+end
+
+local function readFacts(npc, busy)
+    local player = playerObject
+    local motive = false
+    if npc.recordId == 'fargoth' then
+        local quest = types.Player.quests(player)['ms_fargothring']
+        if not quest or type(quest.started) ~= 'boolean' or type(quest.stage) ~= 'number' then return nil end
+        motive = quest.started and quest.stage == 100
+    end
+    return {
+        disposition = integer(types.NPC.getDisposition(npc, player)),
+        speech = integer(types.NPC.stats.skills.speechcraft(player).modified),
+        personality = integer(types.Actor.stats.attributes.personality(player).modified),
+        intelligence = integer(types.Actor.stats.attributes.intelligence(player).modified),
+        reputation = integer(types.NPC.stats.reputation(player).current),
+        resistance = integer(types.NPC.stats.skills.speechcraft(npc).modified),
+        busy = busy, duty = onDuty(npc), hasMotive = motive,
+        -- His personal history comes from the ring topic, not a claim by the player.
+        repeatedTheft = npc.recordId == 'fargoth',
+    }
+end
+
+-- Mirror the Rust willingness floor. No score, skill, quest or authority
+-- supplied by the requester can replace the current engine facts.
+local function willing(f, reason)
+    if f.busy or f.duty then return false end
+    local function cap(x) return math.max(0, math.min(100, x)) end
+    local score = integer((3*cap(f.speech) + cap(f.personality) + cap(f.intelligence))/5)
+        + integer((cap(f.disposition)-50)/2) - integer((cap(f.resistance)-50)/2)
+        + integer(math.max(-50, math.min(50, f.reputation))/5)
+    return (reason == 'known_theft' and f.repeatedTheft and f.disposition >= 40 and score >= 25)
+        or (reason == 'inspect' and f.disposition >= 60 and score >= 40)
+        or (reason == 'favor' and f.hasMotive and f.disposition >= 40 and score >= 35)
+        or (reason == 'brief_help' and f.disposition >= 80 and score >= 45)
+end
+
+local function onAvailability(data)
+    local view = snapshot
+    if not view or not view.waiting or data.sessionId ~= harnessSession
+        or data.snapshotId ~= view.id or data.npc ~= view.actors[view.followId] then return end
+    if core.getRealTime() < view.untilTime and type(data.busy) == 'boolean' then
+        local ok, facts = pcall(readFacts, data.npc, data.busy)
+        if ok and facts then
+            view.facts = facts
+            view.entry.followFacts = facts
+        end
+    end
+    respond('HarnessSnapshot', view.id, {characters = view.waiting})
+    view.waiting, view.entry = nil, nil
 end
 
 local function handleAction(msg)
@@ -264,12 +344,26 @@ local function handleAction(msg)
         if follower.pending then return reject('busy') end
     else
         if follower then return reject('busy') end
+        local agreement = data.agreement
+        if view.followId ~= id or not view.facts or type(agreement) ~= 'table'
+            or agreement.sessionId ~= harnessSession or agreement.snapshotId ~= view.id
+            or agreement.npcId ~= id or (agreement.reason ~= 'favor' and agreement.reason ~= 'brief_help'
+                and agreement.reason ~= 'known_theft' and agreement.reason ~= 'inspect') then
+            return reject('no_agreement')
+        end
+        local ok, facts = pcall(readFacts, npc, view.facts.busy)
+        if not ok or not facts then return reject('facts_changed') end
+        for key, value in pairs(view.facts) do
+            if facts[key] ~= value then return reject('facts_changed') end
+        end
+        if not willing(facts, agreement.reason) then return reject('unwilling') end
         follower = {npc = npc, npcId = id, owner = msg.id, cell = view.cell}
     end
     follower.pending, follower.stop, follower.deadline = msg.id, stop, now + 4
     npc:sendEvent('HarnessMove', {
         sessionId = harnessSession, id = msg.id, owner = follower.owner,
         stop = stop, player = playerObject, validUntil = view.untilTime, deadline = follower.deadline,
+        snapshotId = view.id, reason = not stop and data.agreement.reason or nil,
     })
 end
 
@@ -283,12 +377,27 @@ local function onMovement(data)
     if core.getRealTime() >= f.deadline then return clearFollower('timeout') end
     if not eligible(f.npc, f.cell) then return clearFollower('unavailable') end
     local meters = data.displacementMeters
-    if data.error or type(meters) ~= 'number' or not (meters >= 0 and meters < 30)
-        or (f.stop and (data.followsPlayer ~= false or meters > 0.02))
-        or (not f.stop and (data.followsPlayer ~= true or meters <= 0.1)) then
-        return clearFollower(data.error or 'unconfirmed')
+    if data.error then return clearFollower(data.error, meters) end
+    if type(meters) ~= 'number' or not (meters >= 0 and meters < 30) then
+        return clearFollower('unconfirmed')
     end
-    actionResult(f.pending, f.npcId, nil, data.followsPlayer, meters)
+    if f.stop then
+        local proof = data.stopEvidence
+        if data.followsPlayer ~= false or type(proof) ~= 'table' or proof.previousPackage ~= 'Follow'
+            or proof.resumePackage ~= f.resumePackage or proof.activePackage ~= f.resumePackage
+            or proof.followAbsent ~= true or type(proof.observedSeconds) ~= 'number'
+            or not (proof.observedSeconds >= 0.4 and proof.observedSeconds < 4)
+            or (f.resumePackage == 'Idle' and meters > 0.02) then
+            return clearFollower('unconfirmed', meters)
+        end
+    else
+        if data.followsPlayer ~= true or meters <= 0.1
+            or (data.resumePackage ~= 'Idle' and data.resumePackage ~= 'Wander') then
+            return clearFollower('unconfirmed', meters)
+        end
+        f.resumePackage = data.resumePackage
+    end
+    actionResult(f.pending, f.npcId, nil, data.followsPlayer, meters, data.stopEvidence)
     f.pending, f.deadline = nil, core.getRealTime() + 30
     if f.stop then follower = nil end
 end
@@ -298,7 +407,7 @@ local function handleGetCharactersWhoHear(msg)
     local data = msg.data or {}
     local characterId = data.characterId
     if not characterId then
-        respond('GetCharactersWhoHear', msg.id, { characters = {} })
+        respond(msg.type, msg.id, { characters = {} })
         return
     end
 
@@ -311,13 +420,13 @@ local function handleGetCharactersWhoHear(msg)
     end
 
     if not speaker then
-        respond('GetCharactersWhoHear', msg.id, { characters = {} })
+        respond(msg.type, msg.id, { characters = {} })
         return
     end
 
     local okPos, speakerPos = pcall(function() return speaker.position end)
     if not okPos or not speakerPos then
-        respond('GetCharactersWhoHear', msg.id, { characters = {} })
+        respond(msg.type, msg.id, { characters = {} })
         return
     end
 
@@ -353,7 +462,23 @@ local function handleGetCharactersWhoHear(msg)
     end
 
     table.sort(characters, function(a, b) return a.distanceMeters < b.distanceMeters end)
-    respond('GetCharactersWhoHear', msg.id, { characters = characters })
+    if msg.type == 'HarnessSnapshot' and snapshot and type(data.followNpcId) == 'string' then
+        local npc = snapshot.actors[data.followNpcId]
+        if npc and npc:hasScript('scripts/zdorpgai/follow.lua') then
+            for _, entry in ipairs(characters) do
+                if entry.characterId == data.followNpcId and entry.distanceMeters < 15 then
+                    -- Only the actor-local script can inspect its live package stack.
+                    snapshot.followId, snapshot.entry, snapshot.waiting = entry.characterId, entry, characters
+                    npc:sendEvent('HarnessConsult', {
+                        sessionId = harnessSession, snapshotId = msg.id,
+                        player = playerObject, validUntil = snapshot.untilTime,
+                    })
+                    return
+                end
+            end
+        end
+    end
+    respond(msg.type, msg.id, { characters = characters })
 end
 
 -- Message dispatch
@@ -385,7 +510,7 @@ local function processIncomingMessage(msg)
         handlePlayerStartSpeak(msg)
     elseif msg.type == 'PlayerStopSpeak' then
         handlePlayerStopSpeak(msg)
-    elseif msg.type == 'GetCharactersWhoHear' then
+    elseif msg.type == 'GetCharactersWhoHear' or (harnessSession and msg.type == 'HarnessSnapshot') then
         handleGetCharactersWhoHear(msg)
     else
         print('[ZDORPG:ERROR] Unknown message type: ' .. tostring(msg.type))
@@ -440,6 +565,10 @@ local function onUpdate(dt)
         end
     end
 
+    if snapshot and snapshot.waiting and core.getRealTime() >= snapshot.untilTime then
+        respond('HarnessSnapshot', snapshot.id, {characters = snapshot.waiting})
+        snapshot = nil
+    end
     if follower then
         refreshActors()
         if not eligible(follower.npc, follower.cell) then
@@ -580,5 +709,6 @@ return {
         ZdorpgTargetChanged = onTargetChanged,
         HarnessInput = onInput,
         HarnessMovement = onMovement,
+        HarnessAvailability = onAvailability,
     },
 }

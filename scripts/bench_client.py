@@ -22,7 +22,7 @@ repo = Path(__file__).resolve().parents[1]
 log = scene / "openmw.log"
 deadline = time.monotonic() + 50
 wait_log(log, '[HARNESS_BENCH] arrille active', deadline)
-cmd = [repo / "target/debug/harness", "run", scene / "Zdo", log, repo / "profiles/offline.toml"]
+cmd = [repo / "target/debug/harness", "run", scene / "Zdo52", log, repo / "profiles/offline.toml"]
 with subprocess.Popen(cmd, stdin=subprocess.PIPE, text=True, encoding="utf-8") as client:
     try:
         wait_log(log, 'h1-', deadline)

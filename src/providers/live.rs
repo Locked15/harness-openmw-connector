@@ -1,6 +1,7 @@
 //! Blocking LiteLLM transport, for the voice worker only.
 use super::{
-    Error, Gateway, JSON, MP3, Models, Profile, Response, chat_payload, speech_payload, wav,
+    Advisory, Error, Gateway, JSON, MP3, Models, Profile, Response, Role, chat_payload,
+    speech_payload, wav,
 };
 use reqwest::{
     blocking::{Client as Http, RequestBuilder, multipart},
@@ -277,7 +278,40 @@ impl Client {
     }
 
     pub(super) fn complete(&self, body: &Value) -> Result<String, Error> {
-        let request = self.post("/v1/chat/completions").json(body);
+        self.complete_with_timeout(body, Duration::from_secs(30))
+    }
+
+    pub(super) fn advise(&self, turn: &Advisory<'_>, timeout: Duration) -> Result<String, Error> {
+        self.complete_with_timeout(&turn.payload(&self.models), timeout)
+    }
+
+    pub(crate) fn dialogue(
+        &self,
+        system: &str,
+        data: Value,
+        timeout: Duration,
+    ) -> Result<String, Error> {
+        let body = serde_json::json!({"model":self.models.for_role(Role::Character),"stream":false,"max_tokens":240,
+            "messages":[{"role":"system","content":system},{"role":"user","content":data.to_string()}]});
+        self.complete_with_timeout(&body, timeout)
+    }
+
+    pub(crate) fn player_draft(
+        &self,
+        system: &str,
+        data: Value,
+        timeout: Duration,
+    ) -> Result<String, Error> {
+        let body = serde_json::json!({"model":self.models.for_role(Role::PlayerCharacter),"stream":false,"max_tokens":96,
+            "messages":[{"role":"system","content":system},{"role":"user","content":data.to_string()}]});
+        self.complete_with_timeout(&body, timeout)
+    }
+
+    fn complete_with_timeout(&self, body: &Value, timeout: Duration) -> Result<String, Error> {
+        let request = self
+            .post("/v1/chat/completions")
+            .json(body)
+            .timeout(timeout);
         let response = self.send(request, JSON)?;
         let value: Value =
             serde_json::from_slice(&response.body).map_err(|_| Error::InvalidResponse)?;

@@ -37,7 +37,7 @@ fn execute(provider: &mut Provider, job: Job, lang: &str) -> Result {
             previous,
         } => Output::Answer(provider.reply(
             &id,
-            &name,
+            crate::dialogue::npc_name(lang == "en", &name),
             &question,
             previous.as_ref().map(|(q, a)| (q.as_str(), a.as_str())),
             lang,
@@ -87,5 +87,52 @@ impl Worker {
     }
     pub fn result(&self) -> Option<(u64, Result)> {
         self.receive.try_recv().ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{providers::Profile, replay::PROFILE};
+
+    #[test]
+    fn localized_display_name_does_not_change_actor_identity() {
+        for (language, display, expected) in [
+            ("ru", "Arrille", "Аррилл"),
+            ("en", "Аррилл", "Arrille"),
+            ("ru", "New Companion", "New Companion"),
+        ] {
+            let mut provider = Provider::new(Profile::parse(PROFILE).unwrap(), false).unwrap();
+            let id = if display == "New Companion" {
+                "companion"
+            } else {
+                "arrille"
+            };
+            let answer = execute(
+                &mut provider,
+                Job::Reply {
+                    id: id.into(),
+                    name: display.into(),
+                    question: "Hello".into(),
+                    previous: None,
+                },
+                language,
+            )
+            .unwrap();
+            if id == "arrille" {
+                assert!(matches!(answer,Output::Answer(line) if line.contains(expected)));
+            }
+            let Provider::Mock(mock) = provider else {
+                panic!()
+            };
+            let payload: serde_json::Value =
+                serde_json::from_slice(&mock.requests[0].body).unwrap();
+            assert!(
+                payload["messages"][0]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains(expected)
+            );
+        }
     }
 }

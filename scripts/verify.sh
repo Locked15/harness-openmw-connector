@@ -19,3 +19,11 @@ python3 -B scripts/test_check_docs.py
 python3 -B scripts/check_docs.py
 python3 -B scripts/test_bench.py
 python3 -B scripts/test_play.py
+python3 -B tests/travel/test_travel.py
+lua tests/travel/simulate.lua | python3 -B scripts/check_travel.py /dev/stdin
+python3 -B tests/travel/test_travel_lab.py
+python3 -B tests/escort/test_escort.py
+for source in tests/escort/scripts/harness_escort/*.lua; do luac -p "$source"; done
+python3 -B tests/world/test_world.py
+python3 -B scripts/test_dialogue_lab.py
+python3 -B scripts/test_check_openmw.py
