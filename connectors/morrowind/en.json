@@ -1,4 +1,5 @@
 {
+  "language.question": ["who", "what", "why", "where", "when", "how", "which", "whose", "whom", "hello", "yes", "no", "thanks"],
   "spoken.buy": ["i would like to buy", "i want to buy some", "will you sell me", "i d like to buy", "i want to buy", "how much for", "could i buy", "how much is", "let me buy", "can i buy", "may i buy", "i ll buy", "sell me"],
   "spoken.browse": ["show me your wares", "what do you sell", "let s trade", "show me your goods"],
   "spoken.item.ingred_scrib_jerky_01": ["scrib jerky", "some scrib jerky"],

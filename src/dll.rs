@@ -4,6 +4,22 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use std::io::{self, Write};
+
+pub(crate) fn report(stage: &str, error: &(dyn std::error::Error + 'static)) {
+    let mut out = io::stderr().lock();
+    if let Some(io) = error.downcast_ref::<io::Error>() {
+        let _ = writeln!(
+            out,
+            "dialogue stage={stage} kind={:?} code={}",
+            io.kind(),
+            io.raw_os_error().unwrap_or(0)
+        );
+    } else {
+        let _ = writeln!(out, "dialogue stage={stage} kind=internal code=-1");
+    }
+}
+
 /// Run a single text-only dialogue session. Return 0 on stop, -1 on error,
 /// and -2 for a caught Rust panic. No signal handlers are installed.
 ///
@@ -18,7 +34,8 @@ pub unsafe extern "C" fn omwse_dialogue_v1(
     is_running: Option<extern "C" fn() -> i32>,
     ready: Option<extern "C" fn()>,
 ) -> i32 {
-    catch_unwind(|| {
+    let mut stage = "validate";
+    let status = catch_unwind(std::panic::AssertUnwindSafe(|| {
         let (Some(running), Some(ready)) = (is_running, ready) else {
             return -1;
         };
@@ -53,12 +70,27 @@ pub unsafe extern "C" fn omwse_dialogue_v1(
         if !profile.symlink_metadata().is_ok_and(|m| m.is_file()) {
             return -1;
         }
-        match crate::dialogue::serve_library(dir, file, live == 1, running, ready) {
+        stage = "startup";
+        match crate::dialogue::serve_library(dir, file, live == 1, running, || {
+            stage = "poll";
+            ready();
+        }) {
             Ok(()) => 0,
-            Err(_) => -1,
+            Err(error) => {
+                report(stage, error.as_ref());
+                -1
+            }
         }
-    })
-    .unwrap_or(-2)
+    }))
+    .unwrap_or(-2);
+    if status == -2 || (stage == "validate" && status == -1) {
+        let _ = writeln!(
+            io::stderr().lock(),
+            "dialogue stage={stage} kind={} code={status}",
+            if status == -2 { "panic" } else { "invalid" }
+        );
+    }
+    status
 }
 
 #[cfg(test)]

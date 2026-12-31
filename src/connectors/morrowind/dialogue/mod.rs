@@ -1,5 +1,8 @@
 //! Single-snapshot IPC for the native dialogue window, independent of voice IPC.
+mod language;
 mod lines;
+mod settings;
+use settings::Settings;
 mod locale;
 pub use locale::{npc_name, ui_text};
 mod draft;
@@ -325,6 +328,7 @@ fn respond_control(
 }
 
 struct Job {
+    options: Option<Settings>,
     history: Vec<(String, String)>,
     trust: i16,
     request: Request,
@@ -342,6 +346,7 @@ impl Job {
             route::select(&request)
         };
         Self {
+            options: None,
             history: Vec::new(),
             trust: 0,
             request,
@@ -400,6 +405,7 @@ impl Drop for Worker {
 }
 
 struct Adapter {
+    library: bool,
     awaiting_receipt: VecDeque<Exchange>,
     world: world::World,
     seen: HashSet<String>,
@@ -411,25 +417,62 @@ struct Adapter {
 }
 
 impl Adapter {
+    #[cfg(test)]
     fn new(provider: Provider, english: bool, limit: Option<u64>) -> Self {
+        Self::configured(provider, english, limit, std::path::PathBuf::new(), false)
+    }
+    fn configured(
+        provider: Provider,
+        english: bool,
+        limit: Option<u64>,
+        path: std::path::PathBuf,
+        live: bool,
+    ) -> Self {
         let (outgoing, jobs) = mpsc::sync_channel::<Arc<Job>>(0);
         let (results, incoming) = mpsc::channel();
         // Keep at most one HTTP call in flight and one current snapshot. A newer
         // request can be answered locally even if an old HTTP call has stalled.
         let worker = thread::spawn(move || {
             let mut budget = lines::Budget::new(limit);
+            let mut selected: Option<(Settings, Provider)> = None;
             for job in jobs {
-                let text = if matches!(job.request.kind, Kind::Click | Kind::Preview) {
-                    draft::render(&job, &provider, &mut budget)
+                let active = if let Some(options) = job.options.as_ref() {
+                    if selected.as_ref().is_none_or(|(last, _)| last != options) {
+                        selected = match options.provider(&path, live) {
+                            Ok(p) => Some((options.clone(), p)),
+                            Err(error) => {
+                                crate::dll::report("profile", error.as_ref());
+                                None
+                            }
+                        };
+                    }
+                    selected.as_ref().map(|(_, p)| p)
                 } else {
-                    lines::render(&provider, &job, &mut budget)
+                    Some(&provider)
                 };
+                let mut text = match active {
+                    None => Answer::local(&job),
+                    Some(p) if matches!(job.request.kind, Kind::Click | Kind::Preview) => {
+                        if job.options.as_ref().is_some_and(|s| !s.ai_drafts) {
+                            draft::local(&job)
+                        } else {
+                            draft::render(&job, p, &mut budget)
+                        }
+                    }
+                    Some(p) => lines::render(p, &job, &mut budget),
+                };
+                if matches!(text.source, "live" | "player_live" | "connector")
+                    && !language::accepts(job.english, &text.text)
+                {
+                    text = Answer::local(&job);
+                }
                 if results.send((job.request.id.clone(), text)).is_err() {
                     break;
                 }
             }
         });
         Self {
+            library: false,
             world: world::World::default(),
             awaiting_receipt: VecDeque::new(),
             seen: HashSet::new(),
@@ -470,7 +513,18 @@ impl Adapter {
     }
 
     fn poll(&mut self, dir: &Path, memory: &mut Memory) -> Result<()> {
-        self.world.poll(dir, self.english, memory)?;
+        self.poll_with(dir, memory, respond)
+    }
+
+    fn poll_with(
+        &mut self,
+        dir: &Path,
+        memory: &mut Memory,
+        send: impl FnOnce(&Path, &str, Option<usize>, &str) -> io::Result<()>,
+    ) -> Result<()> {
+        if !self.library {
+            self.world.poll(dir, self.english, memory)?;
+        }
         let input = dir.join("request.txt");
         let body = snapshot(&input)?;
         let Some(id) = body.lines().next().filter(|s| valid_id(s)) else {
@@ -483,21 +537,55 @@ impl Adapter {
             }
             self.seen.insert(id.to_string());
             self.pending = None;
-            let Some(mut request) = Request::parse(&body) else {
+            let (request_body, options) = if self.library
+                && let Some((before, hex)) = body.rsplit_once("\noptions.v1 ")
+            {
+                let Some(settings) = decode(hex.strip_suffix('\n').unwrap_or(hex), 2700)
+                    .and_then(|s| Settings::parse(&s))
+                else {
+                    send(dir, id, None, "")?;
+                    return Ok(());
+                };
+                (&body[..before.len() + 1], Some(settings))
+            } else {
+                (body.as_str(), None)
+            };
+            let Some(mut request) = Request::parse(request_body) else {
                 respond(dir, id, None, "")?;
                 return Ok(());
             };
-            if follow::handle(dir, &request, self.english)? {
-                return Ok(());
-            }
-            if self
-                .world
-                .receive(&mut request, dir, self.english, memory)?
-            {
-                return Ok(());
+            if self.library {
+                if !matches!(request.kind, Kind::Preview | Kind::Click | Kind::Ask) {
+                    return Ok(());
+                }
+            } else {
+                if follow::handle(dir, &request, self.english)? {
+                    return Ok(());
+                }
+                if self
+                    .world
+                    .receive(&mut request, dir, self.english, memory)?
+                {
+                    return Ok(());
+                }
             }
             let trust = self.world.observe(&request, memory)?;
-            let mut job = Job::new(request, self.english);
+            let game_english = options.as_ref().map_or(self.english, |s| s.english);
+            let english = if request.kind == Kind::Ask && self.library {
+                language::choose(
+                    game_english,
+                    &request.query,
+                    request
+                        .actions
+                        .iter()
+                        .map(|a| a.label.as_str())
+                        .chain(std::iter::once(request.npc.as_str())),
+                )
+            } else {
+                game_english
+            };
+            let mut job = Job::new(request, english);
+            job.options = options;
             job.trust = trust;
             if matches!(job.request.kind, Kind::Ask | Kind::Rewrite)
                 && job.index.is_none()
@@ -520,19 +608,22 @@ impl Adapter {
             self.pending = None;
             return Ok(());
         }
-        for (answered, text) in self.incoming.try_iter() {
-            if answered == id {
-                current.answer = Some(text);
+        // Preserve the completed result across failed reads and atomic renames.
+        if current.answer.is_none() {
+            for (answered, text) in self.incoming.try_iter() {
+                if answered == id {
+                    current.answer = Some(text);
+                }
             }
-        }
-        if Instant::now() >= job.deadline {
-            current.answer = Some(Answer::local(job));
-        } else if !current.sent {
-            match self.outgoing.try_send(Arc::clone(job)) {
-                Ok(()) => current.sent = true,
-                Err(mpsc::TrySendError::Full(_)) => {}
-                Err(mpsc::TrySendError::Disconnected(_)) => {
-                    current.answer = Some(Answer::local(job))
+            if Instant::now() >= job.deadline {
+                current.answer = Some(Answer::local(job));
+            } else if !current.sent {
+                match self.outgoing.try_send(Arc::clone(job)) {
+                    Ok(()) => current.sent = true,
+                    Err(mpsc::TrySendError::Full(_)) => {}
+                    Err(mpsc::TrySendError::Disconnected(_)) => {
+                        current.answer = Some(Answer::local(job))
+                    }
                 }
             }
         }
@@ -540,7 +631,7 @@ impl Adapter {
             // A response always carries the source ID. The engine must check it
             // against its current NPC and option snapshot before dispatch.
             if body == snapshot(&input)? {
-                respond(dir, id, job.index, &answer.text)?;
+                send(dir, id, job.index, &answer.text)?;
                 if job.request.kind == Kind::Ask
                     && job.index.is_none()
                     && !answer.text.is_empty()
@@ -558,11 +649,17 @@ impl Adapter {
                         published: Instant::now(),
                     });
                 }
-                println!(
-                    "dialogue kind={} source={}",
-                    job.request.kind.label(),
-                    answer.source
-                );
+                {
+                    use std::io::Write;
+                    let _ = writeln!(
+                        io::stdout().lock(),
+                        "dialogue kind={} source={} lang={} options={}",
+                        job.request.kind.label(),
+                        answer.source,
+                        if job.english { "en" } else { "ru" },
+                        job.options.is_some()
+                    );
+                }
             }
             self.pending = None;
         }
@@ -570,20 +667,49 @@ impl Adapter {
     }
 }
 
+fn backoff(error: &(dyn std::error::Error + 'static), failures: u32) -> Option<Duration> {
+    let io = error.downcast_ref::<io::Error>()?;
+    let temporary = matches!(
+        io.kind(),
+        io::ErrorKind::PermissionDenied
+            | io::ErrorKind::WouldBlock
+            | io::ErrorKind::Interrupted
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::ResourceBusy
+    ) || (cfg!(windows) && matches!(io.raw_os_error(), Some(32 | 33)));
+    (temporary && failures < 12).then(|| INTERVAL * (1 << failures.min(3)))
+}
+
 pub(crate) fn serve_library(
     dir: &Path,
     profile: &str,
     live: bool,
     running: extern "C" fn() -> i32,
-    ready: extern "C" fn(),
+    ready: impl FnOnce(),
 ) -> Result<()> {
     let mut connection = Connection::open(dir, profile, live, false, None, None)?;
+    connection.adapter.library = true;
     let mut memory = Memory::open(":memory:")?;
     let mut stamp = snapshot(&dir.join("reset.txt"))?;
     ready();
+    let mut failures = 0;
     while running() == 1 {
-        connection.standalone(&mut memory, &mut stamp)?;
-        thread::sleep(INTERVAL);
+        match connection.standalone(&mut memory, &mut stamp) {
+            Ok(()) => {
+                failures = 0;
+                thread::sleep(INTERVAL);
+            }
+            Err(error) => {
+                let Some(delay) = backoff(error.as_ref(), failures) else {
+                    return Err(error);
+                };
+                if failures == 0 {
+                    crate::dll::report("retry", error.as_ref());
+                }
+                failures += 1;
+                thread::sleep(delay);
+            }
+        }
     }
     Ok(())
 }
@@ -653,8 +779,10 @@ impl Connection {
             .open(dir.join(".harness-dialogue.lock"))?;
         lock.try_lock()?;
         let initial = snapshot(&dir.join("request.txt"))?;
-        let profile = Profile::parse(&fs::read_to_string(profile)?)?;
-        let mut adapter = Adapter::new(Provider::new(profile, live)?, english, limit);
+        let path = Path::new(profile).to_path_buf();
+        let profile = Profile::parse(&fs::read_to_string(&path)?)?;
+        let mut adapter =
+            Adapter::configured(Provider::new(profile, live)?, english, limit, path, live);
         if let Some(old) = initial.lines().next().filter(|s| valid_id(s)) {
             adapter.seen.insert(old.to_owned());
         }

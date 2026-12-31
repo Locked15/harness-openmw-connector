@@ -238,6 +238,7 @@ fn blocked_provider_expires_locally() {
     let (outgoing, _unavailable) = mpsc::sync_channel(0);
     let (_sender, incoming) = mpsc::channel();
     let mut adapter = Adapter {
+        library: false,
         _worker: Worker(None),
         world: world::World::default(),
         seen: HashSet::new(),
@@ -561,4 +562,83 @@ fn standalone_uses_display_marker_and_forgets_on_engine_clear() -> Result<()> {
     assert!(memory.last_turn(&actor)?.is_none());
     assert!(connection.adapter.pending.is_none());
     Ok(())
+}
+
+#[test]
+fn locked_publication_reuses_result_and_never_resurrects_a_retired_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut memory = Memory::open(":memory:").unwrap();
+    let mut adapter = Adapter::new(mock(), true, None);
+    adapter.library = true;
+    let input = dir.path().join("request.txt");
+    let output = dir.path().join("response.txt");
+    let write = |id, kind| {
+        publish(
+            &input,
+            sample(id, kind, "Travel", &[("travel", "Travel")]).as_bytes(),
+        )
+        .unwrap()
+    };
+    for (id, kind) in [("51", "preview"), ("52", "click")] {
+        write(id, kind);
+        let start = Instant::now();
+        let err = loop {
+            if let Err(e) = adapter.poll_with(dir.path(), &mut memory, |_, _, _, _| {
+                Err(io::ErrorKind::PermissionDenied.into())
+            }) {
+                break e;
+            }
+            assert!(start.elapsed() < Duration::from_secs(2));
+            thread::sleep(Duration::from_millis(1));
+        };
+        assert_eq!(backoff(err.as_ref(), 0), Some(INTERVAL));
+        assert!(backoff(err.as_ref(), 12).is_none());
+        let current = adapter.pending.as_mut().unwrap();
+        current.answer.as_mut().unwrap().text = "cached".into();
+        current.sent = false;
+        if id == "51" {
+            adapter.poll(dir.path(), &mut memory).unwrap();
+            assert_eq!(
+                snapshot(&output).unwrap(),
+                format!("51\n-1\n{}\n", hex("cached"))
+            );
+        }
+    }
+    write("53", "ask");
+    let response = wait_for_response(&mut adapter, &mut memory, dir.path(), "53");
+    assert!(response.starts_with("53\n0\n"));
+    write("52", "click");
+    adapter.poll(dir.path(), &mut memory).unwrap();
+    assert!(adapter.pending.is_none());
+    assert_eq!(snapshot(&output).unwrap(), response);
+    assert!(backoff(&io::Error::from(io::ErrorKind::InvalidData), 0).is_none());
+}
+
+#[test]
+fn menu_language_governs_previews_and_accepts_explicit_foreign_speech() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut memory = Memory::open(":memory:").unwrap();
+    let mut adapter = Adapter::new(mock(), false, None);
+    adapter.library = true;
+    for (id, kind, language, query, english) in [
+        ("71", "preview", "ru", "Travel", false),
+        ("72", "click", "en", "Travel", true),
+        ("73", "ask", "en", "Что такое Имперский легион?", false),
+        ("74", "ask", "ru", "Where can I find Balmora?", true),
+        ("75", "ask", "ru", "Imperial Legion", false),
+        ("76", "ask", "en", "Привет", false),
+    ] {
+        let options = hex(&format!("offline||{language}|||||||||||0|0|1"));
+        let mut body = sample(
+            id,
+            kind,
+            query,
+            &[("travel", "Travel"), ("topic", "Imperial Legion")],
+        );
+        body.push_str(&format!("options.v1 {options}\n"));
+        publish(&dir.path().join("request.txt"), body.as_bytes()).unwrap();
+        let reply = wait_for_response(&mut adapter, &mut memory, dir.path(), id);
+        let text = decode(reply.lines().nth(2).unwrap(), 2048).unwrap();
+        assert!(language::accepts(english, &text), "{id} {text}");
+    }
 }
