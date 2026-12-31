@@ -518,6 +518,8 @@ mod agreement_tests {
             microphone: false,
             mic_once: false,
             live: false,
+            profile_speech: true,
+            game_speech: true,
             allow_follow: true,
             barter_dir: None,
             language: lang,
@@ -531,6 +533,50 @@ mod agreement_tests {
         reply(&mut client, "GetCharactersWhoHear", id, scene(facts()));
         let snapshot = client.channel.queue.back().unwrap().id;
         (client, snapshot)
+    }
+
+    #[test]
+    fn disabling_speech_bypasses_the_worker_but_preserves_the_receipt_gate() {
+        let (mut client, _) = request(HELP, "en");
+        let setting = |id, session, enabled| {
+            Event::Message(Message {
+                id,
+                kind: "HarnessSpeechSetting".into(),
+                response_to: None,
+                data: json!({"sessionId":session,"enabled":enabled}),
+            })
+        };
+        client.event(setting(2, "stale", json!(false))).unwrap();
+        client.event(setting(3, "h1-test", json!("false"))).unwrap();
+        assert!(client.game_speech);
+        client.event(setting(4, "h1-test", json!(false))).unwrap();
+        assert!(!client.game_speech);
+        client.action_reply("voice.refusal.busy").unwrap();
+        assert!(matches!(client.waiting, Some(Waiting::Validate(_))));
+        let turn = client.turn.as_ref().unwrap();
+        assert!(!turn.answer.is_empty() && turn.clip.is_none());
+        assert!(client.memory.last_turn("fargoth").unwrap().is_none());
+        client.profile_speech = false;
+        client.event(setting(5, "h1-test", json!(true))).unwrap();
+        client.action_reply("voice.refusal.busy").unwrap();
+        assert!(matches!(client.waiting, Some(Waiting::Validate(_))));
+    }
+
+    #[test]
+    fn late_synthesis_cannot_undo_a_mute() {
+        let (mut client, _) = request(HELP, "en");
+        client.action_reply("voice.refusal.busy").unwrap();
+        let old = client.turn.as_ref().unwrap().id;
+        client.set_game_speech(false).unwrap();
+        client.set_game_speech(true).unwrap();
+        client
+            .model(
+                old,
+                Ok(crate::voice::worker::Output::Clip(Some((vec![42], 1.0)))),
+            )
+            .unwrap();
+        assert!(matches!(client.waiting, Some(Waiting::Validate(_))));
+        assert!(client.turn.as_ref().unwrap().clip.is_none());
     }
 
     fn actions(client: &Client) -> Vec<&Message> {
