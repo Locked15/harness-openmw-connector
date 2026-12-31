@@ -285,3 +285,34 @@ if arg[1] == '--client' then
     output:close()
     log('Client and Lua: two turns and two save branches OK')
 end
+
+if not arg[1] then
+    -- A stale mailbox cannot arm a subsequent manual conversation.
+    local actor = require('openmw.types').Actor
+    actor.getStance = function() return 0 end
+    actor.STANCE = {Nothing=0}
+    require('openmw.types').NPC.record = function() return {servicesOffered={Barter=true}} end
+    local self = require('openmw.self')
+    self.controls, self.cell = {}, cell
+    local focus, armed, opened = nil, nil, false
+    require('openmw.camera').getFocusRay = function() return {hitObject=focus} end
+    npc.enabled, npc.isValid = true, function() return true end
+    function npc:harnessBarterTicket(token) assert(not armed) armed=token end
+    function npc:activateBy(who) assert(who==require('openmw.self') and armed=='125') opened=true end
+    local function stage(key, session)
+        localScript.eventHandlers.HarnessBarter({sessionId=session or 'h1-four',target=npc,ticket=key})
+    end
+    stage('123')
+    focus=player
+    stage('124')
+    focus=npc
+    stage('124','h1-stale')
+    stage('bad')
+    self.controls.sneak=true
+    stage('124')
+    self.controls.sneak=false
+    assert(not armed and not opened)
+    stage('125')
+    assert(opened)
+    log('Lua trade requires current focus, ticket, session and stance OK')
+end

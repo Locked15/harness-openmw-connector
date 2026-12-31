@@ -24,6 +24,7 @@ pub(super) fn parse(line: &str) -> Option<[bool; 6]> {
 
 pub(super) fn handle(dir: &Path, request: &Request, en: bool) -> std::io::Result<bool> {
     if request.kind != Kind::Ask
+        || super::route::quoted(&request.query)
         || request.query.contains(['[', ']'])
         || request.actions.iter().any(|a| a.kind == "choice")
     {
@@ -39,7 +40,7 @@ pub(super) fn handle(dir: &Path, request: &Request, en: bool) -> std::io::Result
         respond_control(dir, &request.id, None, locale::text(en, key), command)
     };
     let mut phrase = input.as_str();
-    if let Some((name, rest)) = input.split_once(',') {
+    if let Some((name, rest)) = input.split_once([',', '!', '.', '?']) {
         let addressed = |candidate: &str| candidate.to_lowercase() == name.trim();
         if super::matches_name(
             request
@@ -52,8 +53,7 @@ pub(super) fn handle(dir: &Path, request: &Request, en: bool) -> std::io::Result
         ) {
             phrase = rest.trim();
         } else if locale::keys("name.").any(|key| super::matches_name(&key[5..], "", addressed))
-            || (!name.contains(['.', '!', '?'])
-                && name.split_whitespace().count() <= 2
+            || (name.split_whitespace().count() <= 2
                 && willingness::request(&input).is_none()
                 && motives::evaluate(name, Knowledge::default()).is_none()
                 && !locale::mentions(&locale::normalize(name), "warning.intro")
@@ -302,6 +302,54 @@ mod warning_tests {
                 )
             );
         }
+    }
+
+    #[test]
+    fn an_unaddressed_report_keeps_its_context_across_sentences() {
+        for (en, phrase, reason) in [
+            (
+                true,
+                "The pump is broken by the well. Come with me to check it.",
+                "inspect",
+            ),
+            (
+                true,
+                "They are robbing you again. I can help, come with me!",
+                "known_theft",
+            ),
+            (
+                false,
+                "Тебя опять обкрадывают. Я хочу помочь, пойдём со мной!",
+                "known_theft",
+            ),
+        ] {
+            let result = response(en, "Fargoth", phrase, "0 0 0 1 0 0");
+            assert_eq!(result.1, format!("companion.v1 {reason}"), "{phrase}");
+        }
+    }
+
+    #[test]
+    fn calling_another_actor_cannot_recruit_the_current_interlocutor() {
+        for separator in [",", "!", ".", "?"] {
+            let text = format!(
+                "Fargoth{separator} The pump is broken by the well. Come with me to check it."
+            );
+            let accepted = response(true, "Fargoth", &text, "0 0 0 0 0 0");
+            assert_eq!(accepted.1, "companion.v1 inspect");
+            let refused = response(true, "Eldafire", &text, "0 0 0 0 0 0");
+            assert_eq!(
+                refused,
+                (
+                    locale::text(true, "warning.addressee").into(),
+                    String::new()
+                )
+            );
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = request("ask", "Fargoth! 'Stop following me.'", &[]);
+        r.npc = "Fargoth".into();
+        r.flags = parse("0 0 0 0 0 0");
+        assert!(!handle(dir.path(), &r, true).unwrap());
     }
 
     #[test]

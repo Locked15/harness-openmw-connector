@@ -242,3 +242,25 @@ fn courteous_travel_questions_are_not_refusals() {
         assert_eq!(route::select(&request("ask", q, &actions)), None, "{q}");
     }
 }
+
+#[test]
+fn negated_or_quoted_service_does_not_open_a_menu() {
+    let services = [("barter", "Barter"), ("travel", "Travel")];
+    for query in [
+        "I won't trade",
+        "I won’t travel",
+        "Arrille, 'show me your wares'.",
+        "Arrille, 'Travel'.",
+        "О чём речь в примере 'Купить товар'?",
+    ] {
+        assert_eq!(
+            route::select(&request("ask", query, &services)),
+            None,
+            "{query}"
+        );
+    }
+    assert_eq!(
+        route::select(&request("ask", "I'd like to trade.", &services)),
+        Some(0)
+    );
+}

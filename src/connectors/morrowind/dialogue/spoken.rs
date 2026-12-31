@@ -1,5 +1,6 @@
 //! Only a direct request can prepare an offer. The game owns price and payment.
-use super::{locale, matches_name, route};
+pub(crate) use super::route::quoted;
+use super::{locale, matches_name};
 use std::fmt::Write;
 
 pub(crate) enum Intent {
@@ -12,7 +13,7 @@ pub(crate) fn intent(text: &str, id: &str, name: &str) -> Intent {
     if text.contains(['[', ']', '\n', '\r']) {
         return Intent::SpeechOnly;
     }
-    if route::quoted(text) {
+    if quoted(text) {
         return Intent::Talk;
     }
     let mut q = locale::normalize(text);
@@ -83,6 +84,10 @@ mod tests {
             );
         }
         for line in [
+            "Arrille, 'show me your wares'.",
+            "Аррилл, 'продай мне хлеб'.",
+            "Arrille! ’Show me your goods’.",
+            "I won't trade.",
             "Я беру хлеб",
             "[беру хлеб]",
             "[хочу купить хлеб]",

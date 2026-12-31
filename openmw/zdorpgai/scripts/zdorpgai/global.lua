@@ -506,7 +506,7 @@ local function processIncomingMessage(msg)
             and not types.Actor.isDead(playerObject) and not core.isWorldPaused()
             and (npc.position-playerObject.position):length()<220
             and types.NPC.record(npc).servicesOffered.Barter then
-            playerObject:sendEvent('HarnessBarter',{sessionId=harnessSession, target=npc})
+            playerObject:sendEvent('HarnessBarter',{sessionId=harnessSession, target=npc, ticket=data.ticket})
         end
     elseif harnessSession and msg.type == 'HarnessStatus' then
         local text = msg.data and msg.data.text

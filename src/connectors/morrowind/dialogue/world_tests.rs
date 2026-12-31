@@ -500,3 +500,20 @@ fn threats_are_spoken_and_cannot_be_confirmed_as_attacks() {
         assert!(!io.read("response.txt").contains("action.v1"));
     }
 }
+
+#[test]
+fn a_negated_throw_cannot_be_proposed_or_confirmed() {
+    for query in [
+        "[I grab the cup but I won't throw it at the smith]",
+        "[I grab the cup but I won’t throw it at the smith]",
+        "[I grab the cup and say 'throw it at the smith']",
+    ] {
+        let mut io = Mailbox::new(true);
+        let (text, control) = io.ask(ID, query, &[cup()]);
+        assert_eq!(text, locale::text(true, "world.syntax"), "{query}");
+        assert!(control.is_empty());
+        io.send("approve.txt", ID);
+        io.tick();
+        assert!(!io.read("response.txt").contains("action.v1"));
+    }
+}

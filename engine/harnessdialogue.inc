@@ -1,4 +1,33 @@
 // Project Harness, 2026-12-31. GPL-3.0-only. Included inside namespace MWGui.
+// Lua may run on another thread. Never use a mailbox file alone as authorization.
+namespace
+{
+    std::mutex sBarterMutex;
+    std::string sBarterTicket, sBarterActor;
+    std::chrono::steady_clock::time_point sBarterDeadline;
+
+    std::string takeBarterTicket(const MWWorld::Ptr& actor)
+    {
+        std::lock_guard guard(sBarterMutex);
+        std::string ticket;
+        ticket.swap(sBarterTicket);
+        if (ticket.empty() || std::chrono::steady_clock::now() >= sBarterDeadline
+            || actor.isEmpty() || actor.getCellRef().getRefNum().toString() != sBarterActor)
+            return {};
+        return ticket;
+    }
+}
+
+void armBarterTicket(const std::string& actor, const std::string& ticket)
+{
+    if (ticket.empty() || ticket.size() > 40 || ticket.find_first_not_of("0123456789") != std::string::npos)
+        return;
+    std::lock_guard guard(sBarterMutex);
+    sBarterActor = actor;
+    sBarterTicket = ticket;
+    sBarterDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(750);
+}
+
 namespace HarnessWorld
 {
     std::string willingness(const MWWorld::Ptr& npc);

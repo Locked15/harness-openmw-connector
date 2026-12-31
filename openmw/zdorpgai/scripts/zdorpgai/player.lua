@@ -305,6 +305,9 @@ local function openBarter(data)
         or not types.NPC.record(target).servicesOffered.Barter then return end
     local hit=camera.getFocusRay()
     if not hit or hit.hitObject~=target then return end
+    if type(data.ticket)~='string' or not data.ticket:match('^%d+$') or #data.ticket>40
+        or not target.harnessBarterTicket then return end
+    target:harnessBarterTicket(data.ticket)
     target:activateBy(self)
 end
 

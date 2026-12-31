@@ -349,7 +349,7 @@ impl Client {
                 self.status("")?;
                 self.send(
                     "HarnessBarter",
-                    json!({"sessionId": self.channel.session_id(),"npcId":id}),
+                    json!({"sessionId": self.channel.session_id(),"npcId":id,"ticket":offer.lines().next()}),
                 )?;
                 return Ok(());
             }
