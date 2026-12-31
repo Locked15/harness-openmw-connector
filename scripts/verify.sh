@@ -26,6 +26,7 @@ python3 -B tests/travel/test_travel_lab.py
 python3 -B tests/escort/test_escort.py
 for source in tests/escort/scripts/harness_escort/*.lua; do luac -p "$source"; done
 python3 -B tests/world/test_world.py
+python3 -B scripts/test_witness_lab.py
 python3 -B tests/free/test_free.py
 for source in tests/free/scripts/harness_free/*.lua; do luac -p "$source"; done
 python3 -B -m unittest discover -s tests/branch

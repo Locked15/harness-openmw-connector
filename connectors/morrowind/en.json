@@ -48,6 +48,8 @@
   "name.demo_merchant": "Merchant",
   "alias.demo_merchant": ["merchant"],
   "address.arrille": ["arrille"],
+  "name.hlaalu_guard": "Hlaalu Guard",
+  "address.hlaalu_guard": ["hlaalu guard"],
   "name.meldor": "Meldor",
   "name.fargoth": "Fargoth",
   "name.darvame_hleran": "Darvame Hleran",

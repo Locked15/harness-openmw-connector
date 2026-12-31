@@ -11,6 +11,85 @@ use std::{
     time::{Duration, Instant},
 };
 
+// Lua supplies ESM::FormId::toString(), while native receipts use index-file.
+// A generated reference has a separate namespace and a negative file number.
+fn witness_uid(instance: &str) -> Option<String> {
+    let (dynamic, raw) = match instance.strip_prefix('@') {
+        Some(id) => (true, id),
+        None => (false, instance),
+    };
+    let digits = raw.strip_prefix("0x")?;
+    let value = u64::from_str_radix(digits, 16).ok()?;
+    if value == 0 || digits != format!("{value:x}") {
+        return None;
+    }
+    let (index, file) = if dynamic {
+        let group = i32::try_from(value >> 32).ok()?;
+        (value & 0xffff_ffff, -1 - group)
+    } else {
+        (value & 0xff_ffff, i32::try_from(value >> 24).ok()?)
+    };
+    Some(format!("{index}-{file}"))
+}
+
+pub(crate) fn witness_answer(
+    memory: &mut Memory,
+    branch: &str,
+    instance: Option<&str>,
+    question: &str,
+    english: bool,
+) -> Result<Option<&'static str>> {
+    if super::route::quoted(question)
+        || question.contains(['[', ']'])
+        || !locale::mentions(&locale::normalize(question), "world_query.seen")
+    {
+        return Ok(None);
+    }
+    let key = match instance.and_then(witness_uid) {
+        Some(uid) => incident(&Social::new(memory, branch), &uid)?,
+        None => "world.unknown",
+    };
+    Ok(Some(locale::text(english, key)))
+}
+
+fn incident(social: &Social<'_>, uid: &str) -> Result<&'static str> {
+    use crate::services::social::{Perception, Sense};
+    let observations = social.observations(uid)?;
+    let mut incident = None;
+    let mut answer = "world.unknown";
+    for o in observations.iter().rev() {
+        let Perception::Direct { sense } = o.perception else {
+            continue;
+        };
+        let Content::World {
+            source,
+            fact,
+            sense: recorded,
+            ..
+        } = &o.content
+        else {
+            continue;
+        };
+        if sense != *recorded || source != "openmw" || !o.event.key.starts_with("environment.") {
+            continue;
+        }
+        let Some((id, _)) = o.event.key.rsplit_once('.') else {
+            continue;
+        };
+        if *incident.get_or_insert(id) != id {
+            break;
+        }
+        let fact: serde_json::Value = serde_json::from_str(fact)?;
+        match (sense, fact["kind"].as_str()) {
+            (Sense::Sight, Some("impact")) => return Ok("world.saw_impact"),
+            (Sense::Sight, Some("item_handled")) => answer = "world.saw_handling",
+            (Sense::Sound, Some("noise")) if answer == "world.unknown" => answer = "world.heard",
+            _ => {}
+        }
+    }
+    Ok(answer)
+}
+
 enum Decision {
     Say(&'static str),
     Insult,
@@ -286,38 +365,10 @@ impl World {
         Ok(social.trust(actor, "player")?)
     }
     fn recall(&self, r: &Request, memory: &mut Memory) -> Result<&'static str> {
-        use crate::services::social::Perception;
         let Some(scene) = r.scene.as_ref() else {
             return Ok("world.unknown");
         };
-        let observations = self.social(memory).observations(&scene.target.uid)?;
-        let mut incident = None;
-        let mut answer = "world.unknown";
-        for o in observations.iter().rev() {
-            if !matches!(o.perception, Perception::Direct { .. }) {
-                continue;
-            }
-            let Content::World { source, fact, .. } = &o.content else {
-                continue;
-            };
-            if source != "openmw" || !o.event.key.starts_with("environment.") {
-                continue;
-            }
-            let Some((id, _)) = o.event.key.rsplit_once('.') else {
-                continue;
-            };
-            if *incident.get_or_insert(id) != id {
-                break;
-            }
-            let fact: serde_json::Value = serde_json::from_str(fact)?;
-            match fact["kind"].as_str() {
-                Some("impact") => return Ok("world.saw_impact"),
-                Some("item_handled") => answer = "world.saw_handling",
-                Some("noise") if answer == "world.unknown" => answer = "world.heard",
-                _ => {}
-            }
-        }
-        Ok(answer)
+        incident(&self.social(memory), &scene.target.uid)
     }
 
     pub(super) fn receive(
@@ -505,6 +556,60 @@ mod report_tests {
                 ),
                 "{phrase}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod witness_identity_tests {
+    use super::*;
+    #[test]
+    fn asking_a_guard_in_either_language_selects_only_the_named_actor() {
+        for input in [
+            "Стражник Хлаалу, что здесь случилось?",
+            "Hlaalu Guard, what happened?",
+        ] {
+            assert!(super::super::mentions_npc(
+                "hlaalu guard",
+                "Hlaalu Guard",
+                input
+            ));
+            assert!(!super::super::mentions_npc("meldor", "Meldor", input));
+            assert!(locale::mentions(
+                &locale::normalize(input),
+                "world_query.seen"
+            ));
+        }
+    }
+
+    #[test]
+    fn lua_form_ids_map_to_distinct_native_witnesses() {
+        for (lua, native) in [
+            ("0x105ef89", "389001-1"),
+            ("0x100a2f8", "41720-1"),
+            ("0x1", "1-0"),
+            ("@0x1", "1--1"),
+            ("@0x100000001", "1--2"),
+            ("0x100000001", "1-256"),
+            ("@0x16", "22--1"),
+        ] {
+            assert_eq!(witness_uid(lua).as_deref(), Some(native));
+        }
+        for bad in [
+            "",
+            "0x0",
+            "@0x0",
+            "0x01",
+            "0X1",
+            "0xA",
+            "0x+1",
+            "0x-1",
+            "0x80000000000000",
+            "@0x8000000000000000",
+            "389001-1",
+            "0x10000000000000000",
+        ] {
+            assert!(witness_uid(bad).is_none(), "{bad}");
         }
     }
 }

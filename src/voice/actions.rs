@@ -496,7 +496,7 @@ mod agreement_tests {
     }
 
     // Exercise the real channel and turn state machine without a game, audio or network.
-    fn request(text: &str, lang: &'static str) -> (Client, u64) {
+    fn test_client(lang: &'static str) -> Client {
         let session = "h1-test";
         let mut channel = Channel::new(session);
         channel
@@ -508,7 +508,7 @@ mod agreement_tests {
             }))
             .unwrap();
         let profile = Profile::parse(crate::replay::PROFILE).unwrap();
-        let mut client = Client {
+        Client {
             root: Default::default(),
             channel,
             worker: Worker::spawn(Provider::new(profile, false).unwrap(), lang),
@@ -532,7 +532,11 @@ mod agreement_tests {
             allow_follow: true,
             barter_dir: None,
             language: lang,
-        };
+        }
+    }
+
+    fn request(text: &str, lang: &'static str) -> (Client, u64) {
+        let mut client = test_client(lang);
         client.begin(Instant::now(), None, text.into()).unwrap();
         let first = client.channel.queue.back().unwrap();
         assert_eq!(first.kind, "GetCharactersWhoHear");
@@ -601,6 +605,161 @@ mod agreement_tests {
         let mut view = scene(facts());
         view["characters"][1]["instanceId"] = json!(id);
         view
+    }
+
+    const WITNESS: &str = "0x105ef89";
+    const UID: &str = "389001-1";
+
+    fn witnessed(client: &mut Client, uid: &str, kind: &str) -> i64 {
+        use crate::services::social::{Content, EventV1, Sense, Social, Version};
+        Social::new(&mut client.memory, "h1-test")
+            .record(EventV1 {
+                version: Version::V1,
+                branch: "h1-test".into(),
+                key: format!("environment.trial.{kind}"),
+                time_ms: 1,
+                witnesses: vec![uid.into()],
+                content: Content::World {
+                    source: "openmw".into(),
+                    fact: json!({"kind":kind}).to_string(),
+                    sense: if kind == "noise" {
+                        Sense::Sound
+                    } else {
+                        Sense::Sight
+                    },
+                    review: None,
+                },
+            })
+            .unwrap()
+    }
+
+    fn ask_witness(client: &mut Client, view: Value, expected: &str) -> u64 {
+        let english = client.language == "en";
+        let question = if english {
+            "Fargoth, what happened?"
+        } else {
+            "Фаргот, что случилось?"
+        };
+        client.profile_speech = false;
+        client.aim = None;
+        client.begin(Instant::now(), None, question.into()).unwrap();
+        let id = client.channel.queue.back().unwrap().id;
+        reply(client, "GetCharactersWhoHear", id, view);
+        // No worker completion or model-generated text may be needed here.
+        let turn = client.turn.as_ref().unwrap();
+        assert_eq!(turn.npc, "fargoth");
+        let answer = crate::dialogue::voice_text(english, expected);
+        assert!(!answer.is_empty());
+        assert_eq!(turn.answer, answer);
+        assert!(turn.clip.is_none());
+        let check = client.channel.queue.back().unwrap();
+        assert_eq!(check.kind, "GetCharactersWhoHear");
+        assert_ne!(check.id, id);
+        assert!(matches!(client.waiting, Some(Waiting::Validate(next)) if next == check.id));
+        check.id
+    }
+
+    #[test]
+    fn witness_replies_are_local_and_bound_to_the_observing_instance() {
+        for language in ["en", "ru"] {
+            for (instance, uid) in [(WITNESS, UID), ("@0x1", "1--1")] {
+                for (fact, expected) in [
+                    ("impact", "world.saw_impact"),
+                    ("item_handled", "world.saw_handling"),
+                    ("noise", "world.heard"),
+                ] {
+                    let mut client = test_client(language);
+                    witnessed(&mut client, uid, fact);
+                    ask_witness(&mut client, with_instance(instance), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn witness_recall_excludes_other_copies_rumours_and_future_events() {
+        use crate::services::social::Social;
+        for language in ["en", "ru"] {
+            let mut client = test_client(language);
+            client.memory.save("before").unwrap();
+            let event = witnessed(&mut client, UID, "impact");
+            ask_witness(&mut client, with_instance("0x205ef89"), "world.unknown");
+            ask_witness(&mut client, scene(facts()), "world.unknown");
+            let mut social = Social::new(&mut client.memory, "h1-test");
+            social.retell(UID, "1--1", event).unwrap();
+            assert_eq!(social.observations("1--1").unwrap().len(), 1);
+            ask_witness(&mut client, with_instance("@0x1"), "world.unknown");
+            ask_witness(&mut client, with_instance(WITNESS), "world.saw_impact");
+            client.memory.load_checkpoint(Some("before")).unwrap();
+            ask_witness(&mut client, with_instance(WITNESS), "world.unknown");
+        }
+    }
+
+    #[test]
+    fn missing_witness_cannot_delegate_a_reply_to_a_bystander() {
+        let mut client = test_client("en");
+        client.profile_speech = false;
+        witnessed(&mut client, UID, "impact");
+        client
+            .begin(Instant::now(), None, "Fargoth, what happened?".into())
+            .unwrap();
+        let id = client.channel.queue.back().unwrap().id;
+        let mut view = with_instance(WITNESS);
+        view["characters"].as_array_mut().unwrap().pop();
+        reply(&mut client, "GetCharactersWhoHear", id, view);
+        assert!(client.turn.is_none() && client.waiting.is_none());
+    }
+
+    #[test]
+    fn witness_subtitle_requires_the_same_instance_at_delivery_and_receipt() {
+        use crate::connectors::morrowind::memory_key;
+        let dir = tempfile::tempdir().unwrap();
+        let key = memory_key("fargoth", Some(WITNESS));
+        for current in [
+            with_instance("0x105ef88"),
+            scene(facts()),
+            json!({"characters":[]}),
+        ] {
+            let mut client = test_client("ru");
+            client.root = dir.path().to_owned();
+            witnessed(&mut client, UID, "impact");
+            let id = ask_witness(&mut client, with_instance(WITNESS), "world.saw_impact");
+            reply(&mut client, "GetCharactersWhoHear", id, current);
+            assert!(client.turn.is_none());
+            assert!(
+                client
+                    .channel
+                    .queue
+                    .iter()
+                    .all(|m| !matches!(m.kind.as_str(), "HarnessSubtitle" | "SayMp3File"))
+            );
+            assert!(client.memory.last_turn(&key).unwrap().is_none());
+        }
+        let mut client = test_client("en");
+        client.root = dir.path().to_owned();
+        witnessed(&mut client, UID, "noise");
+        let id = ask_witness(&mut client, with_instance(WITNESS), "world.heard");
+        reply(
+            &mut client,
+            "GetCharactersWhoHear",
+            id,
+            with_instance(WITNESS),
+        );
+        let subtitle = client.channel.queue.back().unwrap();
+        assert_eq!(subtitle.kind, "HarnessSubtitle");
+        assert_eq!(subtitle.data["instanceId"], WITNESS);
+        assert_eq!(subtitle.data["npcId"], "fargoth");
+        let expected = crate::dialogue::voice_text(true, "world.heard");
+        assert_eq!(subtitle.data["text"], expected);
+        assert!(client.memory.last_turn(&key).unwrap().is_none());
+        let id = subtitle.id;
+        reply(
+            &mut client,
+            "HarnessReceipt",
+            id,
+            json!({"npcId":"fargoth","instanceId":WITNESS}),
+        );
+        assert_eq!(client.memory.last_turn(&key).unwrap().unwrap().1, expected);
     }
 
     #[test]

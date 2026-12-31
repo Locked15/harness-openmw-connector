@@ -388,6 +388,20 @@ impl Client {
         let Some((_, name, _)) = turn.candidates.iter().find(|c| c.0 == id) else {
             return self.cancel();
         };
+        // The same observer evidence and branch are used inside and outside
+        // the dialogue window. Only voice rendering may use a model here.
+        if let Some(line) = crate::dialogue::witness_answer(
+            &mut self.memory,
+            self.channel.session_id(),
+            turn.instances.get(&id).map(String::as_str),
+            &turn.question,
+            self.language == "en",
+        )? {
+            turn.npc = id;
+            turn.mark(1);
+            let request = turn.id;
+            return self.model(request, Ok(Output::Answer(line.to_owned())));
+        }
         use crate::dialogue::spoken::{self, Intent};
         match spoken::intent(&turn.question, &id, name) {
             Intent::SpeechOnly => {
