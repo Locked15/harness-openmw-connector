@@ -184,8 +184,40 @@ tick(0.3)
 assert(not results[stop])
 tick(0.41)
 assert(not results[stop].error and results[stop].followsPlayer==false)
-assert(results[stop].displacementMeters<=0.02)
+assert(math.abs(results[stop].displacementMeters-60/70)<0.0001)
+local proof = results[stop].stopEvidence
+assert(proof.previousPackage=='Follow' and proof.resumePackage=='Wander')
+assert(proof.activePackage=='Wander' and proof.followAbsent and proof.observedSeconds>=0.4)
 refused(request('Stop'),'not_owned')
+-- A hidden Follow package invalidates the transition even under Wander.
+begin()
+local hidden=request('Stop')
+packages[2]=foreign
+tick(0.1)
+refused(hidden,'unsafe')
+assert(packages[2]==foreign)
+packages[2]=nil
+-- An empty queue cannot stand in for the actor's original Wander.
+begin()
+local mismatch=request('Stop')
+packages={}
+tick(0.1)
+refused(mismatch,'package_changed')
+-- Idle requires an actual interval of rest.
+local expectedStarts=starts
+local idleStart=request('Follow')
+npc.position=vec(npc.position.x-10)
+tick(0.2)
+assert(results[idleStart].followsPlayer and starts==expectedStarts+1)
+local idleStop=request('Stop')
+npc.position=vec(npc.position.x+20)
+tick(0.41)
+assert(not results[idleStop])
+npc.position=vec(npc.position.x+1)
+tick(0.41)
+assert(results[idleStop].stopEvidence.activePackage=='Idle')
+assert(results[idleStop].displacementMeters>0 and results[idleStop].displacementMeters<=0.02)
+packages={wander}
 begin()
 packages[1]=foreign
 tick(0.1)
@@ -207,7 +239,11 @@ original()
 ai.forEachPackage=function(f)
     for _,p in ipairs(packages) do f({type=p.type,target=p.target}) end
 end
-begin()
+packages={}
+local drift=request('Follow')
+npc.position=vec(npc.position.x-10)
+tick(0.2)
+assert(results[drift].followsPlayer)
 local delayed=request('Stop')
 for i=1,4 do
     npc.position=vec(npc.position.x+5)
@@ -216,6 +252,7 @@ for i=1,4 do
 end
 tick(2.1)
 refused(delayed,'timeout')
+packages={wander}
 original()
 begin()
 local saved=packages[1]

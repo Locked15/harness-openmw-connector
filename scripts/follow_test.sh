@@ -102,7 +102,8 @@ if len(records) != 2 or records[0]["data"]["sessionId"] != records[1]["data"]["s
     sys.exit("Missing, repeated or cross-session action receipts")
 
 # Corroborate both receipts with a different NPC script reading the actual AI.
-samples = re.findall(r"\[FOLLOW_TEST\] (\w+) moved=([0-9.]+)", log.read_text(encoding="utf-8", errors="replace"))
+text = log.read_text(encoding="utf-8", errors="replace")
+samples = re.findall(r"\[FOLLOW_TEST\] (\w+) moved=([0-9.]+)", text)
 modes = []
 peak = 0.0
 for mode, meters in samples:
@@ -110,7 +111,11 @@ for mode, meters in samples:
         modes.append(mode)
     if mode == "Follow":
         peak = max(peak, float(meters))
-if modes not in (["Wander", "Follow", "Wander"], ["Idle", "Follow", "Idle"]) or peak <= 0.1:
+restored = check_follow.check_stop(records[1]["data"])
+if modes != [restored, "Follow", restored] or peak <= 0.1:
     sys.exit(f"Independent Fargoth observation failed: {modes} peak={peak:.3f}m")
+post = re.findall(r"\[FOLLOW_POST\] mode=(\w+) elapsed=([0-9.]+) moved=([0-9.]+)", text)
+if not any(mode == restored and float(elapsed) >= 0.4 for mode, elapsed, _ in post):
+    sys.exit("Missing independent post-Follow observation")
 print(f"Fargoth: {' -> '.join(modes)}, peak displacement {peak:.3f}m")
 PY

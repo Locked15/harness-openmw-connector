@@ -25,6 +25,41 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Voice HUD, mock replies and diagnostics use the same embedded catalogs as the window.
+pub fn voice_text(english: bool, key: &str) -> &'static str {
+    locale::text(english, key)
+}
+
+pub(crate) fn exact_command(key: &str, phrase: &str) -> bool {
+    locale::terms(key).any(|command| command == phrase)
+}
+
+/// Commands use direct forms of address only. A case-inflected reference
+/// to someone in conversation does not grant authority over that actor.
+pub(crate) fn matches_name(id: &str, label: &str, matches: impl Fn(&str) -> bool) -> bool {
+    if matches(label) {
+        return true;
+    }
+    let id = id.to_lowercase().replace(' ', "_");
+    let key = format!("name.{id}");
+    [true, false].into_iter().any(|english| {
+        let name = locale::text(english, &key);
+        !name.is_empty() && matches(name)
+    }) || locale::terms(&format!("address.{id}")).any(matches)
+}
+
+pub(crate) fn mentions_npc(id: &str, label: &str, input: &str) -> bool {
+    let words = format!(" {} ", locale::normalize(input));
+    matches_name(id, label, |name| {
+        let normalized = locale::normalize(name);
+        !normalized.is_empty() && words.contains(&format!(" {normalized} "))
+    })
+}
+
+pub(crate) fn mentions_merchant(input: &str) -> bool {
+    locale::mentions(&locale::normalize(input), "mock.merchant")
+}
+
 const MAX_SNAPSHOT: u64 = 1024 * 1024;
 const INTERVAL: Duration = Duration::from_millis(20);
 

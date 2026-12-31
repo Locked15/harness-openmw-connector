@@ -1,4 +1,5 @@
 use harness::{
+    dialogue::{npc_name, voice_text},
     providers::{Profile, Provider},
     replay,
 };
@@ -22,7 +23,13 @@ fn check_gateway(
     let mut provider = Provider::new(profile, mode == "--live")?;
     if !speech_only {
         let start = Instant::now();
-        let response = provider.reply("arrille", "Arrille", "Как тебя зовут?", None, "ru")?;
+        let response = provider.reply(
+            "arrille",
+            npc_name(true, "arrille"),
+            voice_text(false, "voice.probe.question"),
+            None,
+            "ru",
+        )?;
         println!(
             "chat ok chars={} elapsed_ms={}",
             response.chars().count(),
@@ -30,7 +37,8 @@ fn check_gateway(
         );
     }
     let start = Instant::now();
-    let (bytes, seconds) = provider.speech("Меня зовут Аррилл.")?;
+    let sample_text = voice_text(false, "line.name").replace("{name}", npc_name(false, "arrille"));
+    let (bytes, seconds) = provider.speech(&sample_text)?;
     println!(
         "speech ok bytes={} duration_s={seconds:.3} elapsed_ms={}",
         bytes.len(),

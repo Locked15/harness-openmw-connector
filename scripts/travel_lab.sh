@@ -114,6 +114,11 @@ fi
     echo 'data-local="."'
     echo 'content=Morrowind.esm'
     echo 'fallback-archive=Morrowind.bsa'
+    for dlc in Tribunal Bloodmoon; do
+        test -f "GameData/$dlc.esm" && test -f "GameData/$dlc.bsa" || exit 1
+        echo "content=$dlc.esm"
+        echo "fallback-archive=$dlc.bsa"
+    done
     echo "content=harness-$fixture-test.omwscripts"
 } > "$id/openmw.cfg"
 

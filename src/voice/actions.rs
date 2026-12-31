@@ -26,23 +26,21 @@ pub(super) fn parse(text: &str, people: &[Candidate], aim: Option<&str>) -> Comm
         .map_or((None, normalized.as_str()), |(n, v)| {
             (Some(n.trim()), v.trim())
         });
-    let intent = match verb {
-        "/follow" | "follow me" | "следуй за мной" | "иди за мной" => {
+    let intent =
+        if verb == "/follow" || crate::dialogue::exact_command("voice.command.follow", verb) {
             Intent::Follow
-        }
-        "/stop"
-        | "stop following me"
-        | "прекрати следовать за мной"
-        | "перестань идти за мной"
-        | "остановись" => Intent::Stop,
-        _ => return Command::Dialogue,
-    };
+        } else if verb == "/stop" || crate::dialogue::exact_command("voice.command.stop", verb) {
+            Intent::Stop
+        } else {
+            return Command::Dialogue;
+        };
     let mut matched = people.iter().filter(|(id, label, _)| match name {
         None => aim == Some(id.as_str()),
         Some(n) => {
             !n.is_empty()
-                && (label.to_lowercase() == n
-                    || (id.eq_ignore_ascii_case("arrille") && matches!(n, "аррилл" | "арилл")))
+                && crate::dialogue::matches_name(id, label, |candidate| {
+                    candidate.to_lowercase() == n
+                })
         }
     });
     let Some((id, _, _)) = matched.next() else {
@@ -81,6 +79,9 @@ fn confirmed(
                 epoch,
                 follows_player,
                 displacement,
+                stop_evidence: data
+                    .get("stopEvidence")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok()),
             },
         )
 }
@@ -89,7 +90,7 @@ impl Client {
     pub(super) fn request_action(&mut self, intent: Intent, id: String) -> Result<()> {
         if !self.allow_follow {
             self.cancel()?;
-            return self.status("Следование отключено");
+            return self.status("voice.status.disabled");
         }
         let turn = self.turn.as_mut().unwrap();
         turn.npc = id;
@@ -128,7 +129,7 @@ impl Client {
         )?;
         self.waiting = Some(Waiting::ActionResult(id, intent, self.memory.epoch()));
         self.deadline = Instant::now() + RPC_LIMIT;
-        self.status("Проверяю движение…")
+        self.status("voice.status.movement")
     }
 
     pub(super) fn action_result(
@@ -154,14 +155,12 @@ impl Client {
             self.origin.elapsed(),
         );
         println!("action={intent:?} confirmed={success}");
-        let reply = match (success, intent, self.language) {
-            (true, Intent::Follow, "en") => "I'm following you.",
-            (true, Intent::Stop, "en") => "I've stopped following you.",
-            (false, _, "en") => "I can't confirm that.",
-            (true, Intent::Follow, _) => "Я иду за тобой.",
-            (true, Intent::Stop, _) => "Я остановился.",
-            _ => "Не могу этого подтвердить.",
+        let key = match (success, intent) {
+            (true, Intent::Follow) => "voice.action.follow",
+            (true, Intent::Stop) => "voice.action.stop",
+            _ => "voice.action.unconfirmed",
         };
+        let reply = crate::dialogue::voice_text(self.language == "en", key);
         turn.answer = reply.to_string();
         turn.mark(2);
         self.submit(Job::Speak(reply.to_string()))
@@ -172,6 +171,35 @@ impl Client {
 mod tests {
     use super::*;
     use std::time::Duration;
+    #[test]
+    fn localized_commands_require_a_single_direct_addressee() {
+        let mut people = vec![
+            ("arrille".into(), "Arrille".into(), 2.0),
+            ("fargoth".into(), "Fargoth".into(), 1.0),
+        ];
+        assert_eq!(
+            parse("Фаргот, остановись!", &people, Some("arrille")),
+            Command::Request(Intent::Stop, "fargoth".into())
+        );
+        assert_eq!(
+            parse("Арилл, follow me", &people, None),
+            Command::Request(Intent::Follow, "arrille".into())
+        );
+        assert_eq!(
+            parse("Арриллу, следуй за мной", &people, None),
+            Command::Ambiguous
+        );
+        assert_eq!(
+            parse("Аррилл, иди за мной?", &people, None),
+            Command::Dialogue
+        );
+        people.push(("other".into(), "Фаргот".into(), 3.0));
+        assert_eq!(
+            parse("Фаргот, /follow", &people, Some("fargoth")),
+            Command::Ambiguous
+        );
+    }
+
     #[test]
     fn only_direct_address_and_exact_commands() {
         let people = vec![
@@ -231,5 +259,54 @@ mod tests {
         }
         m.response_to = Some(6);
         assert!(!confirmed(&m, "h1-live", pending(), 1, now));
+    }
+
+    #[test]
+    fn stop_requires_a_verified_return_to_the_previous_activity() {
+        let accepts = |data| {
+            let msg = Message {
+                id: 21,
+                kind: "HarnessActionResult".into(),
+                response_to: Some(19),
+                data,
+            };
+            let pending = Pending {
+                npc: "npc",
+                id: 19,
+                intent: Intent::Stop,
+                epoch: 1,
+                deadline: Duration::from_secs(4),
+            };
+            confirmed(&msg, "h1-live", pending, 1, Duration::from_secs(1))
+        };
+        let mut data = json!({
+            "sessionId":"h1-live", "npcId":"npc",
+            "followsPlayer":false, "displacementMeters":0.0
+        });
+        assert!(!accepts(data.clone()));
+        data["displacementMeters"] = json!(0.48);
+        data["stopEvidence"] = json!({
+            "previousPackage":"Follow", "resumePackage":"Wander", "activePackage":"Wander",
+            "followAbsent":true, "observedSeconds":0.41
+        });
+        assert!(accepts(data.clone()));
+        for (field, value) in [
+            ("previousPackage", json!("Idle")),
+            ("resumePackage", json!("Idle")),
+            ("activePackage", json!("Follow")),
+            ("activePackage", json!("Combat")),
+            ("followAbsent", json!(false)),
+            ("observedSeconds", json!(0.39)),
+            ("observedSeconds", json!(4.0)),
+        ] {
+            let mut bad = data.clone();
+            bad["stopEvidence"][field] = value;
+            assert!(!accepts(bad));
+        }
+        data["stopEvidence"]["resumePackage"] = json!("Idle");
+        data["stopEvidence"]["activePackage"] = json!("Idle");
+        assert!(!accepts(data.clone()));
+        data["displacementMeters"] = json!(0.02);
+        assert!(accepts(data));
     }
 }

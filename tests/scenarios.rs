@@ -166,11 +166,26 @@ fn follow() {
             id: 7,
             follows_player: on,
             displacement,
+            stop_evidence: (!on).then_some(StopEvidence {
+                previous_package: Package::Follow,
+                resume_package: Package::Idle,
+                active_package: Package::Idle,
+                follow_absent: true,
+                observed_seconds: 0.4,
+            }),
         };
         assert!(!pending().confirm(now, snapshot(2, distance)));
         assert!(!pending().confirm(now, snapshot(3, 1.2 - distance)));
         assert!(!pending().confirm(now + now, snapshot(3, distance)));
         assert!(pending().confirm(now, snapshot(3, distance)));
+        if intent == Intent::Stop {
+            assert!(!pending().confirm(now, snapshot(3, 0.021)));
+            let mut walking = snapshot(3, 0.52);
+            let proof = walking.stop_evidence.as_mut().unwrap();
+            proof.resume_package = Package::Wander;
+            proof.active_package = Package::Wander;
+            assert!(pending().confirm(now, walking));
+        }
     }
 }
 #[test]

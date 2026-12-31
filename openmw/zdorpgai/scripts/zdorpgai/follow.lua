@@ -38,11 +38,17 @@ local function removeOwned(state)
     return removed
 end
 
-local function report(state, err, meters, ended)
+local function activeMode()
+    local package = interfaces.AI.getActivePackage()
+    return package and package.type or 'Idle'
+end
+
+local function report(state, err, meters, ended, evidence)
     core.sendGlobalEvent('HarnessMovement', {
         npc = self.object, sessionId = state.sessionId, owner = state.owner, id = state.id,
         error = err, followsPlayer = not err and not state.stop,
-        displacementMeters = meters or 0, ended = ended,
+        displacementMeters = meters, ended = ended,
+        resumePackage = state.resumePackage, stopEvidence = evidence,
     })
 end
 
@@ -51,7 +57,8 @@ local function retire(reason)
     job = nil
     if old then
         if not old.stop then removeOwned(old) end
-        report(old, reason, 0, true)
+        local moved = self:isActive() and distance(old.origin, self.position) or nil
+        report(old, reason, moved, true)
     end
 end
 
@@ -92,20 +99,26 @@ local function move(data)
     if now >= data.validUntil or now >= data.deadline then
         return report(data, 'expired')
     end
+    local resume
     if data.stop then
         if not job or job.stop or not job.confirmed or data.sessionId ~= job.sessionId
             or data.owner ~= job.owner or not following(job) then return report(data, 'not_owned') end
         if not safe(data.player, job) then return report(data, 'unsafe') end
+        resume = job.resumePackage
         if not removeOwned(job) then return report(data, 'not_owned') end
         job = nil
     elseif job or data.owner ~= data.id then
         return report(data, 'busy')
     end
     if not safe(data.player) then return report(data, 'unsafe') end
+    local mode = activeMode()
+    if (mode ~= 'Idle' and mode ~= 'Wander') or (data.stop and mode ~= resume) then
+        return report(data, 'package_changed')
+    end
     job = {
         sessionId = data.sessionId, owner = data.owner, id = data.id, stop = data.stop,
         deadline = data.deadline, player = data.player,
-        cell = self.cell, origin = self.position, since = now,
+        cell = self.cell, origin = self.position, since = now, resumePackage = mode,
     }
     if not job.stop then
         job.playerId = data.player.id
@@ -127,10 +140,17 @@ local function update()
     if self.cell ~= job.cell or not safe(job.player, not job.stop and job) then return retire('unsafe') end
     local moved = distance(job.origin, self.position)
     if job.stop then
-        if moved > 0.02 then
+        -- safe() scans the entire queue each update. During Stop it permits
+        -- only Wander or an empty queue, so no hidden Follow can survive.
+        local mode = activeMode()
+        if mode ~= job.resumePackage then return retire('package_changed') end
+        if mode == 'Idle' and moved > 0.02 then
             job.origin, job.since = self.position, now
         elseif now - job.since >= 0.4 then
-            report(job, nil, moved)
+            report(job, nil, moved, nil, {
+                previousPackage = 'Follow', resumePackage = job.resumePackage,
+                activePackage = mode, followAbsent = true, observedSeconds = now - job.since,
+            })
             job = nil
         end
     elseif not following(job) then

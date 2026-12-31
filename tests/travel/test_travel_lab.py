@@ -31,7 +31,9 @@ class LabTests(unittest.TestCase):
         (self.lab / "Temp").mkdir(parents=True)
         (self.lab / "bottle.uuid").write_text("test-only\n")
         for file in ("OpenMW52/openmw.exe", "OpenMW52/resources/sample.txt",
-                     "GameData/Morrowind.bsa", "GameData/Morrowind.esm", "Profile/saves/keep"):
+                     "GameData/Morrowind.bsa", "GameData/Morrowind.esm", "GameData/Tribunal.esm",
+                     "GameData/Tribunal.bsa", "GameData/Bloodmoon.esm", "GameData/Bloodmoon.bsa",
+                     "Profile/saves/keep"):
             path = self.drive / file
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("original")
@@ -111,6 +113,8 @@ profile = Path.cwd().parent / args[args.index("--config") + 1][3:]
         config = (profile / "openmw.cfg").read_text()
         self.assertIn(f'user-data="C:\\{profile.name}"', config)
         self.assertIn("content=harness-travel-test.omwscripts", config)
+        self.assertIn("fallback-archive=Bloodmoon.bsa", config)
+        self.assertIn("content=Tribunal.esm", config)
         self.assertNotIn("zdo", config.lower())
         self.assertTrue((profile / "scripts/harness_travel/observe.lua").exists())
         manifest = (self.lab / "manifest.txt").read_text()

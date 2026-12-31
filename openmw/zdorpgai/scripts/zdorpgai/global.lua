@@ -214,10 +214,10 @@ local function refreshActors()
     end
 end
 
-local function actionResult(id, npcId, err, moving, displacement)
+local function actionResult(id, npcId, err, moving, displacement, evidence)
     respond('HarnessActionResult', id, {
         npcId = npcId, sessionId = harnessSession, error = err,
-        followsPlayer = moving or false, displacementMeters = displacement or 0,
+        followsPlayer = moving or false, displacementMeters = displacement, stopEvidence = evidence,
     })
 end
 
@@ -234,11 +234,11 @@ local function eligible(npc, cell)
     return (a.x-b.x)^2 + (a.y-b.y)^2 + (a.z-b.z)^2 < (15*70)^2
 end
 
-local function clearFollower(reason)
+local function clearFollower(reason, displacement)
     local f = follower
     follower = nil
     if not f then return end
-    if f.pending and reason then actionResult(f.pending, f.npcId, reason) end
+    if f.pending and reason then actionResult(f.pending, f.npcId, reason, false, displacement) end
     if f.npc:isValid() then
         f.npc:sendEvent('HarnessEndFollow', {sessionId = harnessSession, owner = f.owner})
     end
@@ -283,12 +283,27 @@ local function onMovement(data)
     if core.getRealTime() >= f.deadline then return clearFollower('timeout') end
     if not eligible(f.npc, f.cell) then return clearFollower('unavailable') end
     local meters = data.displacementMeters
-    if data.error or type(meters) ~= 'number' or not (meters >= 0 and meters < 30)
-        or (f.stop and (data.followsPlayer ~= false or meters > 0.02))
-        or (not f.stop and (data.followsPlayer ~= true or meters <= 0.1)) then
-        return clearFollower(data.error or 'unconfirmed')
+    if data.error then return clearFollower(data.error, meters) end
+    if type(meters) ~= 'number' or not (meters >= 0 and meters < 30) then
+        return clearFollower('unconfirmed')
     end
-    actionResult(f.pending, f.npcId, nil, data.followsPlayer, meters)
+    if f.stop then
+        local proof = data.stopEvidence
+        if data.followsPlayer ~= false or type(proof) ~= 'table' or proof.previousPackage ~= 'Follow'
+            or proof.resumePackage ~= f.resumePackage or proof.activePackage ~= f.resumePackage
+            or proof.followAbsent ~= true or type(proof.observedSeconds) ~= 'number'
+            or not (proof.observedSeconds >= 0.4 and proof.observedSeconds < 4)
+            or (f.resumePackage == 'Idle' and meters > 0.02) then
+            return clearFollower('unconfirmed', meters)
+        end
+    else
+        if data.followsPlayer ~= true or meters <= 0.1
+            or (data.resumePackage ~= 'Idle' and data.resumePackage ~= 'Wander') then
+            return clearFollower('unconfirmed', meters)
+        end
+        f.resumePackage = data.resumePackage
+    end
+    actionResult(f.pending, f.npcId, nil, data.followsPlayer, meters, data.stopEvidence)
     f.pending, f.deadline = nil, core.getRealTime() + 30
     if f.stop then follower = nil end
 end

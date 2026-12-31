@@ -1,5 +1,6 @@
 //! The profile and explicit runtime selection must agree before reading credentials.
 mod live;
+use crate::dialogue::{mentions_merchant, mentions_npc, npc_name, voice_text};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -440,11 +441,16 @@ impl Provider {
         let target = match self {
             Self::LiteLLM(client) => client.complete(&body)?,
             Self::Mock(mock) => {
-                let question = question.to_lowercase();
+                let named = candidates
+                    .iter()
+                    .any(|(id, name, _)| mentions_npc(id, name, question));
+                let merchant = mentions_merchant(question);
                 let mut hits = candidates.iter().filter(|(id, name, _)| {
-                    question.contains(&name.to_lowercase())
-                        || ((id.contains("merchant") || id == "arrille")
-                            && (question.contains("торгов") || question.contains("merchant")))
+                    if named {
+                        mentions_npc(id, name, question)
+                    } else {
+                        merchant && (id.contains("merchant") || id == "arrille")
+                    }
                 });
                 let result = match (hits.next(), hits.next()) {
                     (Some((id, ..)), None) => id.as_str(),
@@ -597,19 +603,16 @@ impl Mock {
         language: &str,
     ) -> Result<String, Error> {
         let body = chat_payload(&self.models, name, question, previous, language)?;
-        let answer = if language == "en" {
-            match (npc_id, previous) {
-                ("arrille", None) => "My name is Arrille.",
-                (_, Some(_)) => "I remember our conversation. What else do you need?",
-                _ => "Yes, I am here. What do you need?",
+        let english = language == "en";
+        let answer = match (npc_id, previous) {
+            ("arrille", None) => {
+                voice_text(english, "line.name").replace("{name}", npc_name(english, npc_id))
             }
-        } else {
-            match (npc_id, previous) {
-                ("demo_merchant", Some(_)) => "Помню наш разговор. Хочешь посмотреть товар?",
-                ("arrille", None) => "Меня зовут Аррилл.",
-                ("arrille", Some(_)) => "Я уже представился. Хочешь посмотреть товар?",
-                _ => "Да, я здесь. Что тебе нужно?",
+            ("arrille", Some(_)) => voice_text(english, "mock.arrille.return").to_owned(),
+            (_, Some(_)) if english || npc_id == "demo_merchant" => {
+                voice_text(english, "mock.return").to_owned()
             }
+            _ => voice_text(english, "mock.greeting").to_owned(),
         };
         let response = Response::json(json!({"choices":[{"message":{"content":answer}}]}));
         self.post(
@@ -662,11 +665,7 @@ impl Mock {
         body.extend(b"--harness\r\nContent-Disposition: form-data; name=\"file\"; filename=\"speech.wav\"\r\nContent-Type: audio/wav\r\n\r\n");
         body.extend(file);
         body.extend(b"\r\n--harness--\r\n");
-        let text = if language == Some("en") {
-            "What's your name?"
-        } else {
-            "Как тебя зовут?"
-        };
+        let text = voice_text(language == Some("en"), "voice.probe.question");
         self.post(
             "/v1/audio/transcriptions",
             "multipart/form-data; boundary=harness",
@@ -692,6 +691,27 @@ mod tests {
 
     fn mock() -> Mock {
         Mock::new(Profile::parse(OFFLINE).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn mock_selects_exact_names_before_generic_roles() {
+        let mut provider = Provider::new(Profile::parse(OFFLINE).unwrap(), false).unwrap();
+        let people = [
+            ("arrille".into(), "Arrille".into(), 1.0),
+            ("fargoth".into(), "Fargoth".into(), 2.0),
+        ];
+        assert_eq!(
+            provider
+                .classify("Фаргот, где тут торговец?", &people)
+                .unwrap(),
+            "fargoth"
+        );
+        assert_eq!(
+            provider.classify("Торговец, ты здесь?", &people).unwrap(),
+            "arrille"
+        );
+        assert!(provider.classify("Арилл или Fargoth?", &people).is_err());
+        assert!(provider.classify("Fargothian", &people).is_err());
     }
 
     #[test]

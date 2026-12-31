@@ -23,6 +23,24 @@ def results(log):
             yield msg
 
 
+def check_stop(data):
+    proof = data.get("stopEvidence")
+    if not isinstance(proof, dict):
+        raise RuntimeError("Missing package transition")
+    mode = proof.get("activePackage")
+    elapsed = proof.get("observedSeconds")
+    if (data.get("followsPlayer") is not False or proof.get("previousPackage") != "Follow"
+            or mode not in ("Idle", "Wander") or proof.get("resumePackage") != mode
+            or proof.get("followAbsent") is not True
+            or type(elapsed) not in (int, float) or not 0.4 <= elapsed < 4):
+        raise RuntimeError("Unverified end of Follow")
+    distance = data.get("displacementMeters")
+    if (type(distance) not in (int, float) or not 0 <= distance < 30
+            or (mode == "Idle" and distance > 0.02)):
+        raise RuntimeError("Displacement incompatible with restored package")
+    return mode
+
+
 def main():
     directory = Path(sys.argv[1]).resolve()
     if not directory.name.startswith("Bench-follow-") or not (directory / "bench.omwscripts").is_file():
@@ -35,7 +53,7 @@ def main():
     with subprocess.Popen(command, text=True, stdin=subprocess.PIPE, encoding="utf-8") as client:
         try:
             wait_marker(log, "h1-", time.monotonic()+3)
-            time.sleep(2)
+            time.sleep(0.25)
             for i, words in enumerate(("Fargoth, follow me!", "Fargoth, stop following me!"), 1):
                 client.stdin.write(words + "\n")
                 client.stdin.flush()
@@ -51,10 +69,10 @@ def main():
                 d = data["displacementMeters"]
                 moving = data["followsPlayer"]
                 print(f"Follow active: {moving}, displacement: {d:.3f}m")
-                if i == 1 and (not moving or d <= 0.1):
+                if i == 1 and (moving is not True or type(d) not in (int, float) or not 0.1 < d < 30):
                     raise RuntimeError("NPC did not move toward the player")
-                if i == 2 and (moving or not 0 <= d <= 0.02):
-                    raise RuntimeError("NPC did not stop")
+                if i == 2:
+                    print(f"Follow ended, restored {check_stop(data)}")
                 time.sleep(2)
         finally:
             if client.poll() is None:
