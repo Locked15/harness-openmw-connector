@@ -8,6 +8,7 @@ mod route;
 mod social;
 pub(crate) mod spoken;
 mod world;
+pub(crate) use world::witness_answer;
 
 use crate::{
     ipc::publish,
