@@ -6,9 +6,9 @@ import sys
 import time
 
 
-def wait_marker(log, name, deadline):
+def wait_marker(log, name, deadline, count=1):
     while time.monotonic() < deadline:
-        if log.exists() and name in log.read_text(encoding="utf-8", errors="replace"):
+        if log.exists() and log.read_text(encoding="utf-8", errors="replace").count(name) >= count:
             return
         time.sleep(0.05)
     raise RuntimeError("Missing game event " + name)
@@ -45,6 +45,9 @@ def main():
     directory = Path(sys.argv[1]).resolve()
     if not directory.name.startswith("Bench-follow-") or not (directory / "bench.omwscripts").is_file():
         raise ValueError("Requires a new disposable follow scene")
+    actor = sys.argv[2] if len(sys.argv) > 2 else "fargoth"
+    if actor not in ("fargoth", "eldafire"):
+        raise ValueError("Unknown follow trial")
     repo = Path(__file__).resolve().parents[1]
     log = directory / "openmw.log"
     wait_marker(log, "[FOLLOW_FIXTURE]", time.monotonic() + 40)
@@ -55,13 +58,18 @@ def main():
             wait_marker(log, "h1-", time.monotonic()+3)
             time.sleep(0.25)
             # Even a friendly NPC must not obey a bare command.
-            client.stdin.write("Fargoth, follow me!\n")
-            client.stdin.flush()
-            wait_marker(log, "HarnessReceipt", time.monotonic()+5)
-            if list(results(log)) or "[FOLLOW_TEST] Follow " in log.read_text(encoding="utf-8", errors="replace"):
-                raise RuntimeError("Bare command started movement")
-            for i, words in enumerate(("Фаргот, тебя опять обкрадывают. Я хочу помочь, пойдём со мной!",
-                                       "Fargoth, stop following me!"), 1):
+            rejected = [f"{actor.title()}, follow me!"]
+            request = "Фаргот, тебя опять обкрадывают. Я хочу помочь, пойдём со мной!"
+            if actor == "eldafire":
+                rejected.append("Eldafire, they are robbing you again. I can help, come with me!")
+                request = "Eldafire, there is a strange noise by the well. Come with me to check it."
+            for count, phrase in enumerate(rejected, 1):
+                client.stdin.write(phrase + "\n")
+                client.stdin.flush()
+                wait_marker(log, "HarnessReceipt", time.monotonic()+5, count)
+                if list(results(log)) or "[FOLLOW_TEST] Follow " in log.read_text(encoding="utf-8", errors="replace"):
+                    raise RuntimeError("Unsupported invitation started movement")
+            for i, words in enumerate((request, f"{actor.title()}, stop following me!"), 1):
                 client.stdin.write(words + "\n")
                 client.stdin.flush()
                 deadline = time.monotonic()+6
@@ -71,7 +79,7 @@ def main():
                 if len(records) != i:
                     raise RuntimeError("Missing or repeated result")
                 data = records[-1]["data"]
-                if data.get("npcId") != "fargoth" or "error" in data:
+                if data.get("npcId") != actor or "error" in data:
                     raise RuntimeError("Action refused: " + data.get("error", "recipient mismatch"))
                 d = data["displacementMeters"]
                 moving = data["followsPlayer"]

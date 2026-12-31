@@ -3,12 +3,16 @@
 set -eu
 umask 077
 usage() {
-    echo 'Usage: sh scripts/travel_lab.sh <artifact-directory> [--live <profile.toml> | --world take|throw|strike]' >&2
+    echo 'Usage: sh scripts/travel_lab.sh <artifact-directory> [--live <profile.toml> | --world take|throw|strike | --escort]' >&2
     exit 2
 }
 repo=$(cd "$(dirname "$0")/.." && pwd -P)
 mode=travel
-if [ "${2:-}" = --world ]; then
+if [ "${2:-}" = --escort ]; then
+    test "$#" -eq 2 || usage
+    mode=escort
+    set -- "$1"
+elif [ "${2:-}" = --world ]; then
     test "$#" -eq 3 || usage
     case "$3" in take|throw|strike) mode=$3 ;; *) usage ;; esac
     set -- "$1"
@@ -95,9 +99,12 @@ printf '%s  %s/openmw-test.exe\n' "$digest" "$game" | shasum -a 256 -c -
 mkdir "$game/Harness" "$id/scripts"
 printf 'rewrite\n' > "$game/Harness/mode.txt"
 cp "$repo/profiles/settings.cfg" "$id/"
-if [ "$mode" = travel ]; then
+if [ "$mode" = travel ] || [ "$mode" = escort ]; then
     start='Seyda Neen'
-    fixture=travel
+    fixture="$mode"
+    if [ "$mode" = escort ]; then
+        cp "$repo/tests/escort/requests.txt" "$game/Harness/escort-test.txt"
+    fi
 else
     start='Balmora, Meldor: Armorer'
     fixture=world
@@ -164,6 +171,8 @@ kill -0 "$client" 2>/dev/null || { echo 'Dialogue client exited early' >&2; rc=1
 stop_client
 if [ "$fixture" = travel ]; then
     python3 "$repo/scripts/check_travel.py" "$drive/$id/openmw.log"
+elif [ "$fixture" = escort ]; then
+    python3 -B "$repo/scripts/check_escort.py" "$drive/$id/openmw.log"
 else
     python3 "$repo/scripts/check_world.py" "$drive/$id/openmw.log" "$mode" "$PWD/Harness/world-result.txt"
 fi

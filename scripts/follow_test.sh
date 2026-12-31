@@ -2,7 +2,13 @@
 # Use only the dedicated bottle and a fresh, disposable player profile.
 set -eu
 umask 077
-test "$#" -eq 0 || { echo 'Usage: sh scripts/follow_test.sh' >&2; exit 2; }
+actor=fargoth
+if [ "$#" -eq 1 ] && [ "$1" = --eldafire ]; then
+    actor=eldafire
+elif [ "$#" -ne 0 ]; then
+    echo 'Usage: sh scripts/follow_test.sh [--eldafire]' >&2
+    exit 2
+fi
 repo=$(cd "$(dirname "$0")/.." && pwd -P)
 root="$HOME/Applications/HarnessLab"
 cx=/Applications/CrossOver.app/Contents/SharedSupport/CrossOver
@@ -31,6 +37,7 @@ printf 'Follow Bottle/drive_c/%s, log Temp/%s.log\n' "$id" "$id" >> "$root/manif
 cp -R "$repo/openmw/zdorpgai/." "$bench/Zdo52/"
 mkdir -p "$bench/scripts/harness"
 cp "$repo/tests/observe_follow.lua" "$repo/tests/stage_follow.lua" "$bench/scripts/harness/"
+printf "return '%s'\n" "$actor" > "$bench/scripts/harness/trial_actor.lua"
 # A PLAYER timer runs even when a menu pauses the world.
 cat > "$bench/scripts/harness/quit.lua" <<'LUA'
 local core = require('openmw.core')
@@ -71,7 +78,7 @@ export CX_GRAPHICS_BACKEND=d3dmetal GALLIUM_DRIVER=d3d12 WGL_DISABLE_ERROR_DIALO
 unset OPENMW_DECOMPRESS_TEXTURES
 cd OpenMW52
 echo "$id"
-python3 -B - "$bench" "$repo/scripts" "$root/Temp/$id.log" \
+python3 -B - "$bench" "$repo/scripts" "$root/Temp/$id.log" "$actor" \
     "$cx/bin/wine" --bottle "$b" --no-gui --dll 'opengl32=n' --workdir 'C:\OpenMW52' \
     'C:\OpenMW52\openmw.exe' --replace config --config "C:\\$id" --no-grab --skip-menu --start 'Seyda Neen' <<'PY'
 from pathlib import Path
@@ -84,16 +91,18 @@ sys.path.insert(0, sys.argv[2])
 import check_follow
 
 # check_follow owns the Rust process and sends /quit in its finally block.
+actor = sys.argv[4]
 with Path(sys.argv[3]).open("x") as output:
-    game = subprocess.Popen(sys.argv[4:], stdout=output, stderr=subprocess.STDOUT)
+    game = subprocess.Popen(sys.argv[5:], stdout=output, stderr=subprocess.STDOUT)
     try:
-        client = subprocess.run([sys.executable, "-B", check_follow.__file__, str(bench)],
+        client = subprocess.run([sys.executable, "-B", check_follow.__file__, str(bench), actor],
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         print(client.stdout, end="")
         if client.returncode:
             sys.exit("Follow client failed")
-        if not re.search(r"^action=Follow refused=no_request$", client.stdout, re.M):
-            sys.exit("Missing initial refusal")
+        expected = ["no_request", "distrust"] if actor == "eldafire" else ["no_request"]
+        if re.findall(r"^action=Follow refused=(\w+)$", client.stdout, re.M) != expected:
+            sys.exit("Wrong response to an unsupported invitation")
         if re.findall(r"^action=(\w+) confirmed=(\w+)$", client.stdout, re.M) != [
             ("Follow", "true"), ("Stop", "true")
         ]:
@@ -124,9 +133,9 @@ for mode, meters in samples:
         peak = max(peak, float(meters))
 restored = check_follow.check_stop(records[1]["data"])
 if modes != [restored, "Follow", restored] or peak <= 0.1:
-    sys.exit(f"Independent Fargoth observation failed: {modes} peak={peak:.3f}m")
+    sys.exit(f"Independent {actor} observation failed: {modes} peak={peak:.3f}m")
 post = re.findall(r"\[FOLLOW_POST\] mode=(\w+) elapsed=([0-9.]+) moved=([0-9.]+)", text)
 if not any(mode == restored and float(elapsed) >= 0.4 for mode, elapsed, _ in post):
     sys.exit("Missing independent post-Follow observation")
-print(f"Fargoth: {' -> '.join(modes)}, peak displacement {peak:.3f}m")
+print(f"{actor.title()}: {' -> '.join(modes)}, peak displacement {peak:.3f}m")
 PY

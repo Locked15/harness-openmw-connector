@@ -463,6 +463,27 @@ void DialogueWindow::pollChat()
     }
 #ifdef HARNESS_TRAVEL_TEST
     static int stage = 0;
+    if (mPtr.getCellRef().getRefId() == ESM::RefId::stringRefId("fargoth"))
+    {
+        static std::ifstream lines("Harness/escort-test.txt");
+        static const auto opened = now;
+        hover.clear();
+        if (stage < 3 && mPending.empty() && now - opened > std::chrono::milliseconds(500))
+        {
+            std::string question;
+            if (std::getline(lines, question) && !question.empty())
+            {
+                mChat->setOnlyText(question);
+                submit(mChat);
+                if (!mPending.empty())
+                {
+                    ++stage;
+                    Log(Debug::Info) << "[ESCORT_INPUT] sent=" << stage;
+                }
+                return;
+            }
+        }
+    }
     if (mPtr.getCellRef().getRefId() == ESM::RefId::stringRefId("meldor"))
     {
         static std::string mode;
@@ -608,6 +629,11 @@ void DialogueWindow::pollChat()
         std::string control;
         std::getline(in, control);
         in.close();
+#ifdef HARNESS_TRAVEL_TEST
+        if (mKind == "ask" && mPtr.getCellRef().getRefId() == ESM::RefId::stringRefId("fargoth")
+            && (text.empty() || index != -1 || (stage < 3 && !control.empty())))
+            Log(Debug::Info) << "[ESCORT_INPUT] error=unexpected_response";
+#endif
         if (control.empty() && mAccepted.empty())
             return finishChat(index, text);
         if (mKind != "ask" || index != -1 || mOptions != options() || !mTopicsList->getEnabled())
@@ -615,6 +641,10 @@ void DialogueWindow::pollChat()
         if (control.rfind("companion.v1 ", 0) == 0 && mAccepted.empty() && mPtr.getClass().isNpc())
         {
             const bool agreed = HarnessWorld::accompany(id, control.substr(13), mPtr);
+#ifdef HARNESS_TRAVEL_TEST
+            if (agreed)
+                Log(Debug::Info) << "[ESCORT_INPUT] accepted=" << control.substr(13);
+#endif
             finishChat(-1, agreed ? text : mLabels[10]);
             if (agreed)
                 onByeClicked(nullptr);

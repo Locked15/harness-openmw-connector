@@ -2,12 +2,13 @@
 local core = require('openmw.core')
 local self = require('openmw.self')
 local ai = require('openmw.interfaces').AI
+local subject = require('scripts.harness.trial_actor')
 local initial
 local previous
 local last = 0
 local stopTime, stopPosition, sampleTime, samplePosition
 local function update()
-    if self.recordId ~= 'fargoth' then return end
+    if self.recordId ~= subject then return end
     local now = core.getRealTime()
     local package = ai.getActivePackage()
     local mode = package and package.type or 'Idle'

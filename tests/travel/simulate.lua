@@ -85,6 +85,10 @@ if phase=='timeout' then
     return
 end
 -- Replace the native client click and the engine's travel action.
+print('[DRAFT_INPUT] preview_inserted')
+print('[DRAFT_INPUT] edit_preserved')
+print('[DRAFT_INPUT] changed_intent')
+print('[DRAFT_INPUT] click_inserted')
 print('[HARNESS_TRAVEL] question=sent')
 print('[HARNESS_TRAVEL] destination=Balmora')
 print('[HARNESS_TRAVEL] price=24')

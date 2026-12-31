@@ -8,7 +8,9 @@ use std::sync::LazyLock;
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Knowledge {
     pub repeated_theft: bool,
+    /// Personally saw an impact during the current observation window.
     pub observed_danger: bool,
+    /// Heard a recent noise, without identifying its cause.
     pub observed_problem: bool,
 }
 
@@ -66,12 +68,18 @@ struct Terms {
     threat: Vec<String>,
     theft: Vec<String>,
     personal: Vec<String>,
+    third_party: Vec<String>,
     danger: Vec<String>,
     problem: Vec<String>,
+    impact: Vec<String>,
+    noise: Vec<String>,
+    recent: Vec<String>,
     nearby: Vec<String>,
     assist: Vec<String>,
     inspect: Vec<String>,
-    rescue: Vec<String>,
+    evacuate: Vec<String>,
+    avoid_staying: Vec<String>,
+    approach: Vec<String>,
 }
 
 static VOCABULARY: LazyLock<[Terms; 2]> = LazyLock::new(|| {
@@ -145,7 +153,18 @@ pub fn evaluate(phrase: &str, knowledge: Knowledge) -> Option<Assessment> {
     let all = clauses.join(" ");
     let has = |group: fn(&Terms) -> &[String]| VOCABULARY.iter().any(|v| contains(&all, group(v)));
     let threat = has(|v| &v.threat);
-    if !threat && (has(|v| &v.indirect) || has(|v| &v.negative)) {
+    // "Don't stay here" negates staying. It does not negate a later evacuation.
+    // Check the remainder as well, so "Don't stay, don't follow" still fails.
+    let negated = clauses.iter().any(|c| {
+        let rest = VOCABULARY
+            .iter()
+            .flat_map(|v| &v.avoid_staying)
+            .filter_map(|s| c.strip_prefix(s))
+            .find(|s| s.is_empty() || s.starts_with(' '))
+            .unwrap_or(c);
+        VOCABULARY.iter().any(|v| contains(rest, &v.negative))
+    });
+    if !threat && (has(|v| &v.indirect) || negated) {
         return None;
     }
     let requested = clauses
@@ -153,14 +172,24 @@ pub fn evaluate(phrase: &str, knowledge: Knowledge) -> Option<Assessment> {
         .any(|clause| VOCABULARY.iter().any(|v| direct(clause, v)));
     let nearby = has(|v| &v.nearby);
     let inspect = has(|v| &v.inspect);
+    // Do not borrow the place/time of another incident elsewhere in the utterance.
+    let recent_local = |event: fn(&Terms) -> &[String]| {
+        VOCABULARY.iter().any(|v| {
+            clauses
+                .iter()
+                .any(|c| contains(c, event(v)) && contains(c, &v.nearby) && contains(c, &v.recent))
+        })
+    };
+    let other_danger = has(|v| &v.danger);
+    let other_problem = has(|v| &v.problem);
     let (intent, priority, familiar, purpose) = if threat {
         (Intent::Threat, Priority::Urgent, false, false)
-    } else if has(|v| &v.danger) {
+    } else if other_danger || has(|v| &v.impact) {
         (
             Intent::Danger,
             Priority::Urgent,
-            knowledge.observed_danger,
-            has(|v| &v.rescue),
+            knowledge.observed_danger && !other_danger && recent_local(|v| &v.impact),
+            has(|v| &v.evacuate),
         )
     } else if has(|v| &v.theft) {
         // Someone else's loss does not match the addressee's own experience.
@@ -172,7 +201,9 @@ pub fn evaluate(phrase: &str, knowledge: Knowledge) -> Option<Assessment> {
                     .filter_map(|s| c.split_once(s).map(|p| p.0))
                     .min_by_key(|s| s.len())
                     .unwrap_or(c);
-                contains(report, &v.theft) && contains(report, &v.personal)
+                contains(report, &v.theft)
+                    && contains(report, &v.personal)
+                    && !contains(report, &v.third_party)
             })
         });
         (
@@ -185,22 +216,24 @@ pub fn evaluate(phrase: &str, knowledge: Knowledge) -> Option<Assessment> {
             personal && knowledge.repeated_theft,
             has(|v| &v.assist) || inspect,
         )
-    } else if has(|v| &v.problem) {
+    } else if other_problem || has(|v| &v.noise) {
         (
             Intent::Problem,
             Priority::Routine,
-            knowledge.observed_problem,
+            knowledge.observed_problem && !other_problem && recent_local(|v| &v.noise),
             inspect,
         )
     } else {
         return None;
     };
-    let reaction = if threat {
+    let reaction = if threat || (requested && has(|v| &v.approach)) {
         Reaction::Refuse
     } else if !requested || !purpose {
         Reaction::Clarify
     } else if familiar || nearby {
         Reaction::Verify
+    } else if intent == Intent::Danger {
+        Reaction::Clarify
     } else {
         Reaction::Distrust
     };
@@ -248,6 +281,10 @@ mod tests {
             "You stole his purse. Come with me to check it.",
             "Ты украл мой кошелек, пойдем со мной проверим.",
             "Я украл твой кошелек, пойдем со мной, проверим.",
+            "У твоего соседа украли кольцо, я помогу, пойдем со мной.",
+            "Обокрали твоего друга. Пойдем со мной, проверим.",
+            "They robbed your neighbor! I can help, come with me.",
+            "Someone stole your friend's purse. I can help, come with me.",
         ] {
             assert!(
                 evaluate(text, EXPERIENCE)
@@ -270,7 +307,7 @@ mod tests {
             };
             let result = evaluate(text, seen).unwrap();
             assert_eq!(result.priority, Priority::Urgent);
-            assert_eq!(result.reason(), Some("known_danger"), "{text}");
+            assert_eq!(result.reaction, Reaction::Clarify, "{text}");
             assert_eq!(evaluate(text, EXPERIENCE).unwrap().reason(), None);
         }
         let vague = evaluate("Тебя обкрадывают! Пойдём со мной.", EXPERIENCE).unwrap();
@@ -291,14 +328,81 @@ mod tests {
                 observed_problem: true,
                 ..EXPERIENCE
             };
+            assert_eq!(evaluate(text, seen).unwrap().reason(), Some("inspect"));
             assert_eq!(
-                evaluate(text, seen).unwrap().reason(),
-                Some("known_problem")
+                evaluate(text, EXPERIENCE).unwrap().reason(),
+                Some("inspect")
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_recent_local_impact_or_noise_matches_the_witness() {
+        let both = Knowledge {
+            observed_danger: true,
+            observed_problem: true,
+            ..EXPERIENCE
+        };
+        for (text, reason) in [
+            (
+                "Тут только что кого-то ударили. Пойдём со мной в укрытие.",
+                "known_danger",
+            ),
+            (
+                "A man was just struck nearby! Come with me to safety.",
+                "known_danger",
+            ),
+            ("Этот шум рядом. Пойдём со мной, проверим.", "known_problem"),
+            (
+                "I heard that noise here just now. Come with me to check.",
+                "known_problem",
+            ),
+        ] {
+            assert_eq!(
+                evaluate(text, both).unwrap().reason(),
+                Some(reason),
+                "{text}"
             );
             assert_eq!(
                 evaluate(text, EXPERIENCE).unwrap().reason(),
                 Some("inspect")
             );
+        }
+        for text in [
+            "Кого-то ударили. Мы сейчас здесь. Пойдём со мной в укрытие.",
+            "Someone was hit here. Come with me to safety.",
+            "A man was just struck far away. Come with me to safety.",
+            "Здесь шум. Пойдём со мной, проверим.",
+            "I heard a noise. Come with me to check.",
+            "Здесь только что сломался насос. Пойдём со мной, проверим.",
+            "A child is drowning nearby. Come with me to rescue him!",
+        ] {
+            assert!(
+                !matches!(
+                    evaluate(text, both).unwrap().reason(),
+                    Some("known_danger" | "known_problem")
+                ),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn do_not_walk_into_harm_or_ignore_a_negative_request() {
+        for text in [
+            "Пожар рядом! Пойдём со мной в огонь!",
+            "Fire here! Come with me into the burning house.",
+        ] {
+            assert_eq!(
+                evaluate(text, EXPERIENCE).unwrap().reaction,
+                Reaction::Refuse
+            );
+        }
+        for text in [
+            "Не стой здесь, пожар! Не иди со мной в укрытие.",
+            "Don't stay here, fire! Don't come with me to safety.",
+        ] {
+            assert_eq!(evaluate(text, EXPERIENCE), None);
         }
     }
 

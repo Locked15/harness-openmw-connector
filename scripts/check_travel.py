@@ -7,11 +7,14 @@ import re
 import sys
 
 MARKER = "[HARNESS_TRAVEL]"
+DRAFT = "[DRAFT_INPUT]"
+DRAFT_STAGES = ("preview_inserted", "edit_preserved", "changed_intent", "click_inserted")
 FIELDS = {
     "start": set(),
     "route": {"npc", "destination", "x", "y", "z", "initial"},
     "before": {"cell", "grid", "x", "y", "z", "gold", "range"},
     "dialogue": set(),
+    **dict.fromkeys(DRAFT_STAGES, frozenset()),
     "question": {"question"},
     "destination": {"destination"},
     "price": {"price"},
@@ -29,11 +32,13 @@ def require(ok, message):
 def parse(lines):
     stages = {}
     for number, line in enumerate(lines, 1):
-        if MARKER not in line:
+        marker = DRAFT if DRAFT in line else MARKER
+        if marker not in line:
             continue
-        parts = line.partition(MARKER)[2].strip().split()
+        parts = line.partition(marker)[2].strip().split()
         require(bool(parts), f"Empty marker at line {number}")
         stage, sep, _ = parts[0].partition("=")
+        require((stage in DRAFT_STAGES) == (marker == DRAFT), "Incorrect event source")
         if stage == "error":
             raise ValueError(f"Fixture failed: {parts[0]}")
         expected = STAGES[len(stages)] if len(stages) < len(STAGES) else "end of log"

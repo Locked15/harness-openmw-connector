@@ -611,12 +611,12 @@ mod agreement_tests {
                 "known_theft",
             ),
             (
-                "Fargoth, fire! Come with me to safety.",
+                "Fargoth, someone was just hit nearby! Come with me to safety.",
                 "observedDanger",
                 "known_danger",
             ),
             (
-                "The pump is broken by the well. Come with me to check it.",
+                "There was a noise here just now. Come with me to check it.",
                 "observedProblem",
                 "known_problem",
             ),

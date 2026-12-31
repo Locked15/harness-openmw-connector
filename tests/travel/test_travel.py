@@ -34,6 +34,7 @@ class TravelTests(unittest.TestCase):
 
     def test_false_success(self):
         for old, new in [
+            ("[DRAFT_INPUT]", "[HARNESS_TRAVEL]"), ("edit_preserved", "edit_overwritten"),
             ("darvame_hleran", "stranger"), ("question=sent", "question=skipped"),
             ("destination=Balmora", "destination=Vivec"), ("price=24", "price=25"),
             ("done", "done=false"), ("price=24", "price=0"), ("price=24", "price=24 price=25"),

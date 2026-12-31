@@ -267,8 +267,8 @@ mod tests {
     #[test]
     fn a_matching_observation_can_justify_investigation_without_a_prior_favor() {
         let theft = "Тебя опять обкрадывают. Я хочу помочь, пойдём со мной!";
-        let fire = "Fire! Come with me to safety.";
-        let pump = "У колодца сломан насос. Пойдём со мной, проверим.";
+        let impact = "Someone was just hit nearby! Come with me to safety.";
+        let noise = "Здесь только что раздался шум. Пойдём со мной, проверим.";
         let base = FollowFacts {
             disposition: 40,
             ..facts()
@@ -283,7 +283,7 @@ mod tests {
                 Reason::KnownTheft,
             ),
             (
-                fire,
+                impact,
                 FollowFacts {
                     observed_danger: true,
                     ..base
@@ -291,7 +291,7 @@ mod tests {
                 Reason::KnownDanger,
             ),
             (
-                pump,
+                noise,
                 FollowFacts {
                     observed_problem: true,
                     ..base
@@ -349,7 +349,7 @@ mod tests {
             ..base
         };
         assert!(assess(Some(&unrelated), theft).is_err());
-        assert!(assess(Some(&unrelated), fire).is_err());
+        assert!(assess(Some(&unrelated), impact).is_err());
     }
 
     #[test]
@@ -358,8 +358,22 @@ mod tests {
         let f = FollowFacts {
             disposition: 60,
             speech: 39,
+            observed_danger: true,
+            observed_problem: true,
             ..facts()
         };
+        for warning in [
+            "Не стой здесь, пожар! Пойдём со мной в укрытие.",
+            "Don't stay here, fire! Come with me to safety.",
+            "У колодца сломан насос. Пойдём со мной, проверим.",
+        ] {
+            assert_eq!(assess(Some(&f), warning), Ok(Reason::Inspect));
+            let low = FollowFacts {
+                disposition: 45,
+                ..f
+            };
+            assert_eq!(assess(Some(&low), warning), Err(Refusal::Unpersuaded));
+        }
         assert_eq!(assess(Some(&f), pump), Ok(Reason::Inspect));
         assert_eq!(
             assess(

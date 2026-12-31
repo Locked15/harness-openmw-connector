@@ -19,6 +19,25 @@ enum Decision {
     Act(Verb),
 }
 
+// Mentioning a verb anywhere in a warning is not an instruction. Require a
+// direct step at the start, even in bracketed descriptions of the scene.
+pub(super) fn player_action(words: &str) -> bool {
+    let action = locale::terms("world_intent.player")
+        .find_map(|s| words.strip_prefix(s)?.strip_prefix(' '))
+        .unwrap_or(words);
+    ["take", "move", "throw", "strike"].iter().any(|kind| {
+        locale::terms(&format!("world_intent.{kind}")).any(|term| {
+            if let Some(stem) = term.strip_suffix('*') {
+                action.starts_with(stem)
+            } else {
+                action
+                    .strip_prefix(term)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+            }
+        })
+    })
+}
+
 fn classify(request: &Request) -> Option<Decision> {
     if request.kind != Kind::Ask || request.actions.iter().any(|a| a.kind == "choice") {
         return None;
@@ -43,6 +62,16 @@ fn classify(request: &Request) -> Option<Decision> {
     if named && locale::mentions(&q, "world_query.where") {
         return Some(Decision::Locate);
     }
+    if take
+        && !bracketed
+        && !named
+        && !strike
+        && !throw
+        && !moving
+        && locale::mentions(&q, "intent.travel")
+    {
+        return None;
+    }
     if matches("question") || request.query.contains('?') {
         return (bracketed || named && (take || moving || strike || throw))
             .then_some(Decision::Say("world.uncertain"));
@@ -50,6 +79,9 @@ fn classify(request: &Request) -> Option<Decision> {
     if locale::mentions(&q, "intent.negative") || matches("uncertain") {
         return (bracketed || strike || throw || take || moving)
             .then_some(Decision::Say("world.uncertain"));
+    }
+    if (strike || throw || take || moving) && !player_action(&q) {
+        return Some(Decision::Say("voice.refusal.need_details"));
     }
     if [strike, throw, moving].into_iter().filter(|v| *v).count() > 1 {
         return Some(Decision::Say("world.unclear"));
@@ -63,7 +95,7 @@ fn classify(request: &Request) -> Option<Decision> {
     if moving {
         return Some(Decision::Act(Verb::Move));
     }
-    if take && !bracketed && locale::mentions(&q, "skeptic.theft_report") {
+    if take && locale::mentions(&q, "skeptic.theft_report") {
         return Some(Decision::Say("voice.refusal.need_details"));
     }
     if take && (named || bracketed || !locale::mentions(&q, "intent.travel")) {
@@ -398,5 +430,46 @@ impl World {
         feedback.push('\n');
         crate::ipc::publish(&dir.join("world-feedback.txt"), feedback.as_bytes())?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod report_tests {
+    use super::super::tests::request;
+    use super::*;
+
+    #[test]
+    fn reported_theft_and_violence_are_not_player_commands() {
+        for phrase in [
+            "A thief is stealing your cup.",
+            "A burglar steals the cup.",
+            "[A thief is stealing your cup]",
+            "The guard grabs the axe and strikes the smith.",
+            "Вор смог украсть стакан.",
+            "Разбойник ударил кузнеца топором.",
+            "Я видел, как вор пытался украсть стакан.",
+        ] {
+            assert!(
+                !matches!(
+                    classify(&request("ask", phrase, &[])),
+                    Some(Decision::Act(_))
+                ),
+                "{phrase}"
+            );
+        }
+        for phrase in [
+            "Я краду стакан.",
+            "I steal the cup.",
+            "[I grab the cup]",
+            "Беру стакан",
+        ] {
+            assert!(
+                matches!(
+                    classify(&request("ask", phrase, &[])),
+                    Some(Decision::Act(Verb::Take))
+                ),
+                "{phrase}"
+            );
+        }
     }
 }
