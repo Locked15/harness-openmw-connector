@@ -32,3 +32,5 @@ sh -n scripts/branch_lab.sh
 for source in tests/branch/scripts/harness_branch/*.lua; do luac -p "$source"; done
 python3 -B scripts/test_dialogue_lab.py
 python3 -B scripts/test_check_openmw.py
+python3 -B scripts/test_omwse_lab.py
+for source in openmw/harness-omwse/scripts/harness_omwse/*.lua tests/omwse/*.lua; do luac -p "$source"; done
