@@ -108,14 +108,14 @@ pub fn decide(intent: Intent, allow_follow: bool, actor: &Actor) -> Decision {
         return Decision::Deny;
     }
     match intent {
-        Intent::Follow if allow_follow => Decision::Probe("NpcStartFollowCharacter"),
-        Intent::Stop if allow_follow => Decision::Probe("NpcStopFollowCharacter"),
+        Intent::Follow if allow_follow => Decision::Probe("HarnessFollow"),
+        Intent::Stop if allow_follow => Decision::Probe("HarnessStop"),
         Intent::Talk => Decision::Dialogue,
         _ => Decision::Deny,
     }
 }
 
-/// Offline evidence gate. A Lua ACK alone carries none of this information.
+/// Action evidence gate. A Lua ACK alone carries none of this information.
 pub struct Observation<'a> {
     pub npc: &'a str,
     pub epoch: u64,
