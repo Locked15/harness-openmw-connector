@@ -1,10 +1,10 @@
 pub mod audio;
+pub mod compatibility;
 pub mod connectors;
-pub mod services;
 pub use connectors::morrowind::dialogue;
+pub use harness_core::{memory, services};
 pub mod director;
 pub mod ipc;
-pub mod memory;
 pub mod providers;
 pub mod replay;
 pub mod voice;

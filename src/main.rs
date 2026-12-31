@@ -77,8 +77,14 @@ fn replay_once() -> replay::Result<()> {
 }
 
 fn main() -> replay::Result<()> {
+    harness::compatibility::check()
+        .map_err(|why| format!("incompatible Harness Core API: {why:?}"))?;
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
+        [cmd] if cmd=="contracts" => {
+            println!("{}", harness::compatibility::report());
+            Ok(())
+        }
         [cmd,file,mode,flag] if cmd=="check-speech" && mode=="--live" && flag=="--save-sample" => check_gateway(file,mode,true,true),
         [cmd, rest @ ..] if cmd=="omwse" => harness::omwse::run(rest),
         [cmd, rest @ ..] if cmd=="dialogue" => harness::dialogue::run(rest),
@@ -100,6 +106,6 @@ fn main() -> replay::Result<()> {
             println!("Transport ACK received. Mock only. t1,t2,t4,t5,t6 (us)={:?} t7=unmeasured",r.stages_us.unwrap());
             Ok(())
         }
-        _ => Err("usage: harness run <mod-dir> <log> <profile> [--live] [--mic|--mic-once|--pcm-once=N] [--allow-follow] [--dialogue-dir=<dir> [--ui=en|ru]] [--en] [--world=<name>] | omwse <profile> [--live] [--en] | dialogue <dir> <profile> [--live] [--en] [--ui=en|ru] [--limit=N] | replay | check-gateway <file> --live|--mock | check-speech <file> --live|--mock [--save-sample] | check-profile <file> | prepare <new-dir> | probe <mod-dir> <log>".into()),
+        _ => Err("usage: harness run <mod-dir> <log> <profile> [--live] [--mic|--mic-once|--pcm-once=N] [--allow-follow] [--dialogue-dir=<dir> [--ui=en|ru]] [--en] [--world=<name>] | omwse <profile> [--live] [--en] | dialogue <dir> <profile> [--live] [--en] [--ui=en|ru] [--limit=N] | contracts | replay | check-gateway <file> --live|--mock | check-speech <file> --live|--mock [--save-sample] | check-profile <file> | prepare <new-dir> | probe <mod-dir> <log>".into()),
     }
 }

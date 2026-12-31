@@ -463,22 +463,33 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 
 [[package]]
-name = "harness"
+name = "harness-core"
 version = "0.1.0"
+source = "git+https://github.com/Locked15/project-harness.git?rev=f5b83734f87d9e431b9ab5fb5f0bc1fc63c7b2a5#f5b83734f87d9e431b9ab5fb5f0bc1fc63c7b2a5"
 dependencies = [
- "cc",
  "cpal",
- "ctrlc",
  "libc",
  "reqwest",
  "rusqlite",
  "serde",
  "serde_json",
  "symphonia",
- "tempfile",
  "toml",
  "url",
  "zeroize",
+]
+
+[[package]]
+name = "harness-openmw-connector"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "ctrlc",
+ "harness-core",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

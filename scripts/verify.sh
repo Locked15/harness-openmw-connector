@@ -4,6 +4,7 @@ cd "$(dirname "$0")/.."
 cargo fmt --check
 cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
+cargo run --locked --quiet -- contracts
 cargo run --locked --quiet -- check-profile profiles/litellm.example.toml
 cargo run --locked --quiet -- check-gateway profiles/offline.toml --mock
 temp=$(mktemp -d)

@@ -1,6 +1,6 @@
 # Проверка OMWSE на штатном OpenMW
 
-Подготовь [Стенд CrossOver](lab.md) и расположи [OMWSE](https://github.com/Locked15/omwse/tree/develop) рядом с Harness. Собери оба проекта из каталога Harness.
+Подготовь [Стенд CrossOver](lab.md) и расположи [OMWSE](https://github.com/Locked15/omwse/tree/develop) рядом с каталогом `harness-openmw-connector`. Выполни обе сборки из корня коннектора. Компонент `harness::omwse` в `src/omwse.rs` обслуживает текстовые запросы расширителя. Для обращения к моделям он использует провайдеры ядра. Этот путь не требует патча движка.
 
 ~~~sh
 cargo build --locked

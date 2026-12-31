@@ -1,6 +1,7 @@
 use harness::{
     director::*,
     ipc::{Event, Lines, Message, Tail, publish},
+    memory::Memory,
     providers::{Mock, Profile},
     replay::{self, LOG, PROFILE},
 };
@@ -268,18 +269,143 @@ fn slots() {
     assert_eq!(files["voice_002.mp3"], 2);
 }
 #[test]
-fn handoff_catalog() {
-    let cases: Vec<Value> = serde_json::from_str(include_str!("fixtures/cases.json")).unwrap();
-    let sources = [
-        include_str!("scenarios.rs"),
-        include_str!("../src/memory.rs"),
-        include_str!("../src/providers.rs"),
-    ]
-    .join("\n");
-    assert_eq!(cases.len(), 20);
-    for case in cases {
-        assert!(sources.contains(&format!("fn {}(", case["id"].as_str().unwrap())));
+fn sight() {
+    let mut memory = Memory::open(":memory:").unwrap();
+    let noise = memory
+        .observe(&["guard", "demo_merchant"], false, "shouting")
+        .unwrap();
+    let hit = memory
+        .observe(&["guard"], true, "patron hit first")
+        .unwrap();
+    let guard = memory.recall("guard", 8).unwrap();
+    assert_eq!(
+        (
+            guard[0].id,
+            guard[0].kind.as_str(),
+            guard[0].source.as_str()
+        ),
+        (hit, "sight", "engine")
+    );
+    assert_eq!((guard[1].id, guard[1].kind.as_str()), (noise, "sound"));
+    assert_eq!(memory.recall("demo_merchant", 8).unwrap(), guard[1..]);
+}
+
+#[test]
+fn absent() {
+    let mut memory = Memory::open(":memory:").unwrap();
+    let event = memory.observe(&["guard"], true, "fight").unwrap();
+    assert!(memory.recall("absent", 1).unwrap().is_empty());
+    assert!(memory.retell("absent", "demo_merchant", event).is_err());
+    assert!(memory.recall("demo_merchant", 1).unwrap().is_empty());
+    memory.retell("guard", "absent", event).unwrap();
+    assert_eq!(memory.recall("absent", 1).unwrap()[0].text, "fight");
+}
+
+#[test]
+fn rumour() {
+    let mut memory = Memory::open(":memory:").unwrap();
+    let event = memory.observe(&["guard"], true, "fight").unwrap();
+    let report = memory.retell("guard", "demo_merchant", event).unwrap();
+    memory.retell("demo_merchant", "visitor", report).unwrap();
+    let heard = memory.recall("visitor", 10).unwrap();
+    assert_eq!(heard.len(), 1);
+    assert_eq!(heard[0].kind, "rumour");
+    assert_eq!(heard[0].source, "demo_merchant");
+    assert_eq!(heard[0].cause, Some(report));
+    assert!(memory.retell("visitor", "other", event).is_err());
+}
+
+#[test]
+fn summary() {
+    let mut memory = Memory::open(":memory:").unwrap();
+    let a = memory.observe(&["guard"], true, "fight").unwrap();
+    let b = memory.observe(&["demo_merchant"], false, "noise").unwrap();
+    for round in 1..=2 {
+        for _ in 0..31 {
+            for actor in ["guard", "demo_merchant"] {
+                memory.remember_turn(actor, actor, "reply").unwrap();
+            }
+        }
+        for (actor, kind, own) in [("guard", "sight", a), ("demo_merchant", "sound", b)] {
+            let folded = memory.summary(actor).unwrap();
+            assert_eq!(folded.len(), 2);
+            let fact = folded.iter().find(|row| row.kind == kind).unwrap();
+            assert_eq!((fact.count, fact.latest_id), (1, own));
+            let turns = folded.iter().find(|row| row.kind == "turn").unwrap();
+            assert_eq!(turns.count, 31 * round - 10);
+            let all = memory.recall(actor, 100).unwrap();
+            assert_eq!(all.len() as i64, 31 * round + 1);
+            assert!(
+                all.iter()
+                    .all(|row| row.id == own || (row.kind == "turn" && row.text == actor))
+            );
+        }
     }
+}
+
+#[test]
+fn restore() {
+    let mut memory = Memory::open(":memory:").unwrap();
+    memory.save("before").unwrap();
+    let event = memory.observe(&["guard"], true, "fight").unwrap();
+    memory
+        .remember_turn("guard", "Did you see it?", "Yes")
+        .unwrap();
+    memory.save("after").unwrap();
+    let old_epoch = memory.epoch();
+    memory.load_checkpoint(Some("before")).unwrap();
+    assert_ne!(memory.epoch(), old_epoch);
+    assert!(memory.recall("guard", 10).unwrap().is_empty());
+    assert!(memory.recent_turns("guard").unwrap().is_empty());
+    assert!(memory.retell("guard", "other", event).is_err());
+    memory.load_checkpoint(Some("after")).unwrap();
+    assert_eq!(
+        memory.recall("guard", 10).unwrap().last().unwrap().id,
+        event
+    );
+    assert_eq!(memory.last_turn("guard").unwrap().unwrap().1, "Yes");
+    load_clears_unacknowledged_audio();
+}
+
+#[test]
+fn handoff_catalog() {
+    use std::collections::BTreeSet;
+    // Keep actual function references: a deleted or renamed test fails compilation.
+    macro_rules! scenarios {
+        ($($case:ident),+) => {{
+            $(let _: fn() = $case;)+
+            BTreeSet::from([$(stringify!($case)),+])
+        }};
+    }
+    let covered = scenarios!(
+        explicit_target,
+        no_target,
+        invalid_target,
+        no_actor,
+        sight,
+        absent,
+        rumour,
+        summary,
+        restore,
+        duplicate,
+        travel,
+        peace,
+        follow,
+        combat_off,
+        transfer,
+        silence,
+        interrupt,
+        background,
+        slots,
+        gateway
+    );
+    let cases: Vec<Value> = serde_json::from_str(include_str!("fixtures/cases.json")).unwrap();
+    let expected = cases
+        .iter()
+        .map(|case| case["id"].as_str().unwrap())
+        .collect::<BTreeSet<_>>();
+    assert_eq!(cases.len(), 20);
+    assert_eq!(expected, covered);
 }
 
 #[test]
@@ -329,4 +455,35 @@ fn live_file_probe() {
             .count(),
         1
     );
+}
+
+#[test]
+fn gateway() {
+    use harness::providers::{Error, Provider};
+    let sensitive = "private-gateway-error";
+    for (status, content_type, expected) in [
+        (403, "application/json", Error::Http(403)),
+        (429, "application/json", Error::Http(429)),
+        (200, "application/json", Error::InvalidResponse),
+        (200, "audio/mpeg", Error::InvalidResponse),
+    ] {
+        let mut mock = Mock::new(Profile::parse(PROFILE).unwrap()).unwrap();
+        let body = serde_json::json!({"error":sensitive})
+            .to_string()
+            .into_bytes();
+        mock.fail_next(status, content_type, body);
+        let mut provider = Provider::Mock(Box::new(mock));
+        let error = provider.speech("Test line").unwrap_err();
+        assert_eq!(error, expected);
+        assert!(!format!("{error} {error:?}").contains(sensitive));
+        let Provider::Mock(mock) = &provider else {
+            panic!("unexpected provider fallback")
+        };
+        assert_eq!(mock.requests.len(), 1);
+        let request = &mock.requests[0];
+        assert_eq!((request.method, request.path), ("POST", "/v1/audio/speech"));
+        assert!(!String::from_utf8_lossy(&request.body).contains(sensitive));
+        // No automatic retries. Only a separate, explicit call should produce audio.
+        assert!(provider.speech("Another turn").unwrap().1 > 0.);
+    }
 }
