@@ -1,5 +1,7 @@
 -- Simulate engine bindings. No client, data files, or input devices required.
 local phase = arg[1] or 'success'
+local scenario = (phase=='cancel' or phase=='poor') and phase or 'travel'
+package.loaded['scripts.harness_travel.mode'] = scenario
 local base = arg[0]:match('^(.*[/\\])') or './'
 local function vec(x, y, z)
     local function add(a,b) return vec(a.x+b.x,a.y+b.y,a.z+b.z) end
@@ -11,7 +13,7 @@ local origin = {isExterior=true, name='Seyda Neen', gridX=-2, gridY=-9}
 local destination = {isExterior=true, name='Balmora', gridX=-3, gridY=-3}
 local actor = {recordId='darvame hleran', position=vec(-10000,-70000,900), cell=origin, enabled=true}
 local player = {cell=origin, position=vec(-12000,-71000,850)}
-local inv = {gold=17}
+local inv = {gold=scenario=='travel' and 17 or 0}
 local clock, mode, quits, moves, grants = 0, nil, 0, 0, 0
 local observe
 function inv:countOf(id) assert(id=='gold_001') return self.gold end
@@ -55,6 +57,17 @@ package.loaded['openmw.interfaces'] = {UI={
 }}
 local setup = dofile(base..'scripts/harness_travel/setup.lua').engineHandlers
 observe = dofile(base..'scripts/harness_travel/observe.lua')
+local function transition(nextMode, target)
+    local old=mode
+    mode=nextMode
+    local ui=package.loaded['openmw.interfaces'].UI
+    ui.modes=mode=='Travel' and {'Dialogue','Travel'} or {mode}
+    observe.eventHandlers.UiModeChanged({oldMode=old,newMode=mode,arg=target})
+end
+function actor:activateBy(who)
+    assert(who.object==player and not mode)
+    transition('Dialogue',actor)
+end
 local function frame(t)
     clock=t
     if not mode then setup.onUpdate(0.01) end
@@ -75,7 +88,7 @@ if phase=='wrong' then
 end
 frame(0.1)
 frame(3.9)
-assert(not mode and moves==1 and grants==1)
+assert(not mode and moves==1 and grants==(scenario=='poor' and 0 or 1))
 frame(4.1)
 frame(4.2)
 assert(mode=='Dialogue')
@@ -90,12 +103,28 @@ print('[DRAFT_INPUT] edit_preserved')
 print('[DRAFT_INPUT] changed_intent')
 print('[DRAFT_INPUT] click_inserted')
 print('[HARNESS_TRAVEL] question=sent')
+if scenario~='travel' then
+    transition('Travel',actor)
+    frame(4.3)
+    print('[HARNESS_TRAVEL] offer destination=Balmora price=24 enabled='..(scenario=='poor' and '0' or '1'))
+    transition('Dialogue',nil)
+    frame(4.4)
+    if scenario=='poor' then
+        frame(5)
+        assert(quits==1 and moves==1 and grants==0 and inv.gold==0 and mode=='Dialogue')
+        return
+    end
+    frame(5.3)
+    print('[HARNESS_TRAVEL] retry=sent')
+    transition('Travel',actor)
+    frame(5.4)
+end
 print('[HARNESS_TRAVEL] destination=Balmora')
 print('[HARNESS_TRAVEL] price=24')
 mode=nil
 player.position=vec(-18999,-19000,475)
 player.cell=destination
 inv.gold=inv.gold-24
-frame(5)
-frame(5.5)
+frame(6)
+frame(6.5)
 assert(quits==1 and moves==1 and grants==1)

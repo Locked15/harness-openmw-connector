@@ -3,12 +3,17 @@
 set -eu
 umask 077
 usage() {
-    echo 'Usage: sh scripts/travel_lab.sh <artifact-directory> [--live <profile.toml> | --world take|throw|strike | --escort | --free barter|pickup]' >&2
+    echo 'Usage: sh scripts/travel_lab.sh <artifact-directory> [--live <profile.toml> | --travel cancel|poor | --world take|throw|strike | --escort | --free barter|pickup]' >&2
     exit 2
 }
 repo=$(cd "$(dirname "$0")/.." && pwd -P)
 mode=travel
-if [ "${2:-}" = --free ]; then
+scenario=travel
+if [ "${2:-}" = --travel ]; then
+    test "$#" -eq 3 || usage
+    case "$3" in cancel|poor) scenario=$3 ;; *) usage ;; esac
+    set -- "$1"
+elif [ "${2:-}" = --free ]; then
     test "$#" -eq 3 || usage
     case "$3" in barter|pickup) mode=$3 ;; *) usage ;; esac
     set -- "$1"
@@ -120,6 +125,10 @@ else
 fi
 cp "$repo/tests/$fixture/harness-$fixture-test.omwscripts" "$id/"
 cp -R "$repo/tests/$fixture/scripts/harness_$fixture" "$id/scripts/"
+if [ "$fixture" = travel ]; then
+    printf "return '%s'\n" "$scenario" > "$id/scripts/harness_travel/mode.lua"
+    printf '%s\n' "$scenario" > "$game/Harness/travel-test.txt"
+fi
 if [ "$fixture" = free ]; then
     printf "return '%s'\n" "$mode" > "$id/scripts/harness_free/mode.lua"
     "$repo/target/debug/harness" prepare "$id/Zdo"
@@ -196,7 +205,7 @@ rc=0
 kill -0 "$client" 2>/dev/null || { echo 'Dialogue client exited early' >&2; rc=1; }
 stop_client
 if [ "$fixture" = travel ]; then
-    python3 "$repo/scripts/check_travel.py" "$drive/$id/openmw.log"
+    python3 "$repo/scripts/check_travel.py" "$drive/$id/openmw.log" --case "$scenario"
 elif [ "$fixture" = free ]; then
     python3 -B "$repo/scripts/check_free.py" "$drive/$id/openmw.log" "$mode"
 elif [ "$fixture" = escort ]; then
