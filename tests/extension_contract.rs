@@ -239,3 +239,36 @@ fn external_omwse_host_round_trip() {
         host.wait_for(&mailbox, |s| s == expected);
     }
 }
+
+#[test]
+fn contracts_report_matches_the_linked_build_without_a_game_or_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = Command::new(BINARY)
+        .arg("contracts")
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+    assert!(fs::read_dir(dir.path()).unwrap().next().is_none());
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["connector"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        report["core"]["package"],
+        harness_core::contract::PACKAGE_VERSION
+    );
+    assert_eq!(
+        report["core"]["api"],
+        json!(harness_core::contract::current())
+    );
+    assert_eq!(report["requires"]["major"], 1);
+    let required = report["requires"]["features"].as_array().unwrap();
+    assert_eq!(
+        required.contains(&json!("audio.capture")),
+        cfg!(feature = "microphone")
+    );
+    assert_eq!(
+        report["omwse"],
+        json!({"version":1,"service":"harness.chat","actions":false})
+    );
+}
