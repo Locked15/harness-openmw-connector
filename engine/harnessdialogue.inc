@@ -69,6 +69,44 @@ namespace
     }
 }
 
+namespace
+{
+    // One writer, one reader. A completed rename is the only visible transition.
+    void publishDialogueMarker(const std::string& path, const std::string& token)
+    {
+        const auto tmp = path + ".tmp";
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        out << token << '\n';
+        out.close();
+        std::error_code ec;
+        if (out)
+            std::filesystem::rename(tmp, path, ec);
+        if (!out || ec)
+            Log(Debug::Warning) << "Harness dialogue marker unavailable";
+    }
+}
+
+void DialogueWindow::clear()
+{
+    resetReference();
+    mSpokenTicket.clear();
+    mSpokenProduct.clear();
+    if (!mChat)
+        return;
+    mPending.clear();
+    mFeedbackId.clear();
+    resetProposal();
+    mPreviews.clear();
+    mVariants.clear();
+    mDraft.clear();
+    mQuery.clear();
+    {
+        std::lock_guard guard(sBarterMutex);
+        sBarterTicket.clear();
+    }
+    publishDialogueMarker("Harness/reset.txt", std::to_string(Clock::now().time_since_epoch().count()));
+}
+
 void DialogueWindow::initChat()
 {
     std::string mode;
@@ -343,6 +381,9 @@ void DialogueWindow::request(std::string kind, std::string query, std::string or
             << MWBase::Environment::get().getMechanicsManager()->getDerivedDisposition(mPtr) << ' '
             << static_cast<int>(other.getSkill(ESM::Skill::Speechcraft).getModified()) << ' '
             << (faction.empty() ? "-" : hexText(faction.toString())) << '\n';
+        const auto ref = mPtr.getCellRef().getRefNum();
+        if (ref.isSet())
+            out << "instance.v1 " << hexText(ref.toString()) << '\n';
         auto& store = player.getClass().getInventoryStore(player);
         for (int slot = 0; slot < MWWorld::InventoryStore::Slots; ++slot)
         {
@@ -425,6 +466,7 @@ void DialogueWindow::dispatch(Option option)
 
 void DialogueWindow::finishChat(int index, const std::string& text)
 {
+    const std::string requestId = std::move(mPending);
     mPending.clear();
     mHint->setOnlyText("");
     if (mKind == "look")
@@ -464,7 +506,15 @@ void DialogueWindow::finishChat(int index, const std::string& text)
     {
         const bool selected = index >= 0 && static_cast<size_t>(index) < mOptions.size();
         if (!selected || (std::get<0>(mOptions[index]) != "topic" && std::get<0>(mOptions[index]) != "choice"))
+        {
             addMessageBox(text.empty() ? mLabels[4] : text);
+            // Only a displayed line earns a receipt. Keep the text out of the log.
+            if (!selected && !requestId.empty() && !text.empty())
+            {
+                Log(Debug::Info) << "[HARNESS_DIALOGUE_ACK] " << requestId;
+                publishDialogueMarker("Harness/displayed.txt", requestId);
+            }
+        }
         if (selected)
             dispatch(mOptions[index]);
     }
@@ -492,6 +542,34 @@ void DialogueWindow::pollChat()
     }
 #ifdef HARNESS_TRAVEL_TEST
     static int stage = 0;
+    if (mPtr.getCellRef().getRefId() == ESM::RefId::stringRefId("arrille")
+        && std::filesystem::is_regular_file("Harness/branch-test.txt"))
+    {
+        static auto opened = now;
+        hover.clear();
+        if (stage == 0 && mPending.empty() && now - opened > std::chrono::milliseconds(500))
+        {
+            std::string question;
+            std::ifstream input("Harness/branch-test.txt");
+            if (std::getline(input, question) && !question.empty())
+            {
+                mChat->setOnlyText(question);
+                submit(mChat);
+                stage = 1;
+                return;
+            }
+        }
+        if (stage == 1 && mPending.empty())
+        {
+            stage = 2;
+            opened = now;
+        }
+        if (stage == 2 && now - opened > std::chrono::seconds(1))
+        {
+            stage = 3;
+            return onByeClicked(nullptr);
+        }
+    }
     if (mPtr.getCellRef().getRefId() == ESM::RefId::stringRefId("fargoth"))
     {
         static std::ifstream lines("Harness/escort-test.txt");

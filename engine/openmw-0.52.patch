@@ -326,6 +326,12 @@ diff --git a/apps/openmw/mwgui/dialogue.hpp b/apps/openmw/mwgui/dialogue.hpp
 +        void pollFeedback();
  
          void onTradeComplete();
+@@ -158,4 +162,4 @@
+         void onFrame(float dt) override;
+-        void clear() override { resetReference(); }
++        void clear() override;
+ 
+         void updateTopics();
 @@ -226,4 +230,46 @@
  
          void updateTopicFormat();

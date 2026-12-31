@@ -83,7 +83,14 @@ fn control_as(query: &str, profession: Option<&str>) -> String {
     );
     publish(&dir.path().join("request.txt"), r.id.as_bytes()).unwrap();
     let mut state = world::World::default();
-    state.receive(&mut r, dir.path(), false).unwrap();
+    state
+        .receive(
+            &mut r,
+            dir.path(),
+            false,
+            &mut crate::memory::Memory::open(":memory:").unwrap(),
+        )
+        .unwrap();
     snapshot(&dir.path().join("response.txt"))
         .unwrap()
         .lines()

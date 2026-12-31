@@ -90,7 +90,7 @@ local function checkTarget()
             sessionId = session,
         })
     end
-    return targetId
+    return targetId, targetId and result.hitObject.id
 end
 
 -------------------------------------------------------------------------------
@@ -239,12 +239,13 @@ local function clearHud()
     listeningHideTime = nil
 end
 
-local function sendInput(kind, target)
+local function sendInput(kind, target, instanceId)
     core.sendGlobalEvent('HarnessInput', {
         sessionId = session,
         kind = kind,
         playerId = self.object.recordId,
         npcId = target,
+        instanceId = instanceId,
     })
 end
 
@@ -273,10 +274,10 @@ local function updateInput()
         lastPulse, heldCell, armed = nil, nil, true
     elseif armed then
         armed = false
-        local ok, target = pcall(checkTarget)
+        local ok, target, instanceId = pcall(checkTarget)
         if not ok then return end
         lastPulse, heldCell = now, self.object.cell
-        sendInput('HarnessPress', target)
+        sendInput('HarnessPress', target, instanceId)
     elseif lastPulse and now - lastPulse >= 0.25 then
         lastPulse = now
         sendInput('HarnessHeld')
@@ -294,6 +295,7 @@ free.init(function(text, npc, item, confirmed)
     local encoded = text:gsub('.',function(c) return string.format('%02x',c:byte()) end)
     core.sendGlobalEvent('HarnessFreeLine', {
         hex=encoded, player=self.object, sessionId=session, npcId=npc and npc.recordId,
+        instanceId=npc and npc.id,
     })
 end)
 

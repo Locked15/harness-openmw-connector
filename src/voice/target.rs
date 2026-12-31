@@ -1,16 +1,36 @@
 use super::worker::Candidate;
 use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 
-pub fn snapshot(data: &Value) -> Vec<Candidate> {
+pub(super) fn same_instance(data: &Value, expected: Option<&str>) -> bool {
+    match data.get("instanceId") {
+        Some(value) => expected.is_some() && value.as_str() == expected,
+        None => expected.is_none(),
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Snapshot {
+    pub people: Vec<Candidate>,
+    pub instances: HashMap<String, String>,
+}
+
+pub(super) fn snapshot(data: &Value) -> Snapshot {
     let Some(rows) = data["characters"].as_array() else {
-        return vec![];
+        return Snapshot::default();
     };
     if data.get("error").is_some() || rows.len() > 128 {
-        return vec![];
+        return Snapshot::default();
     }
-    let mut ids = std::collections::HashSet::new();
-    let mut candidates = Vec::new();
+    let mut ids = HashSet::new();
+    let mut instances = HashSet::new();
+    let mut result = Snapshot::default();
     for row in rows {
+        if let Some(id) = row["characterId"].as_str()
+            && !ids.insert(id)
+        {
+            return Snapshot::default();
+        }
         let (Some(id), Some(name), Some(distance)) = (
             row["characterId"].as_str(),
             row["name"].as_str(),
@@ -18,8 +38,14 @@ pub fn snapshot(data: &Value) -> Vec<Candidate> {
         ) else {
             continue;
         };
-        if !ids.insert(id) {
-            return vec![];
+        if let Some(instance) = row.get("instanceId") {
+            let Some(instance) = super::actor_id(instance) else {
+                return Snapshot::default();
+            };
+            if !instances.insert(instance.clone()) {
+                return Snapshot::default();
+            }
+            result.instances.insert(id.to_owned(), instance);
         }
         if [id, name]
             .iter()
@@ -28,10 +54,12 @@ pub fn snapshot(data: &Value) -> Vec<Candidate> {
         {
             continue;
         }
-        candidates.push((id.to_string(), name.to_string(), distance));
+        result
+            .people
+            .push((id.to_string(), name.to_string(), distance));
     }
-    candidates.sort_by(|a, b| a.2.total_cmp(&b.2));
-    candidates
+    result.people.sort_by(|a, b| a.2.total_cmp(&b.2));
+    result
 }
 
 pub enum Choice {
@@ -72,6 +100,35 @@ pub fn choose(people: &[Candidate], words: &str, aim: Option<&str>, last: Option
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::connectors::morrowind::memory_key;
+    use serde_json::json;
+
+    #[test]
+    fn instance_keys_are_distinct_and_legacy_records_stay_readable() {
+        assert_eq!(memory_key("guard", None), "guard");
+        assert_ne!(memory_key("guard", Some("1")), memory_key("guard", None));
+        assert_ne!(memory_key("a:b", Some("c")), memory_key("a", Some("b:c")));
+        assert_ne!(memory_key("a", Some("bc")), memory_key("ab", Some("c")));
+    }
+
+    #[test]
+    fn malformed_instances_are_not_legacy_and_ambiguous_lists_are_rejected() {
+        let row = json!({"characterId":"guard","name":"Guard","distanceMeters":3});
+        for value in [Value::Null, json!(1), json!(""), json!("a\nb")] {
+            let mut invalid = row.clone();
+            invalid["instanceId"] = value;
+            assert!(snapshot(&json!({"characters":[invalid]})).people.is_empty());
+        }
+        let mut a = row.clone();
+        a["instanceId"] = json!("0x1");
+        let mut b = a.clone();
+        b["characterId"] = json!("second");
+        assert!(snapshot(&json!({"characters":[a,b]})).people.is_empty());
+        b["characterId"] = json!("guard");
+        b["instanceId"] = json!("0x2");
+        assert!(snapshot(&json!({"characters":[a,b]})).people.is_empty());
+    }
+
     #[test]
     fn localized_names_keep_priority_and_require_unique_matches() {
         let mut people = vec![

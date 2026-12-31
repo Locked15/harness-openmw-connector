@@ -179,10 +179,10 @@ fn invalid_options_never_shift_indices() {
     }
 }
 
-fn wait_for_response(adapter: &mut Adapter, dir: &Path, id: &str) -> String {
+fn wait_for_response(adapter: &mut Adapter, memory: &mut Memory, dir: &Path, id: &str) -> String {
     let start = Instant::now();
     loop {
-        adapter.poll(dir).unwrap();
+        adapter.poll(dir, memory).unwrap();
         let response = snapshot(&dir.join("response.txt")).unwrap();
         if response.lines().next() == Some(id) {
             return response;
@@ -194,6 +194,7 @@ fn wait_for_response(adapter: &mut Adapter, dir: &Path, id: &str) -> String {
 
 #[test]
 fn latest_click_wins_and_replayed_id_is_ignored() {
+    let mut memory = Memory::open(":memory:").unwrap();
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("request.txt");
     let mut adapter = Adapter::new(mock(), false, None);
@@ -205,9 +206,9 @@ fn latest_click_wins_and_replayed_id_is_ignored() {
         .unwrap()
     };
     send("1", "preview");
-    adapter.poll(dir.path()).unwrap();
+    adapter.poll(dir.path(), &mut memory).unwrap();
     send("2", "click");
-    let response = wait_for_response(&mut adapter, dir.path(), "2");
+    let response = wait_for_response(&mut adapter, &mut memory, dir.path(), "2");
     let lines = response.lines().collect::<Vec<_>>();
     assert_eq!(lines.len(), 3);
     assert_eq!(lines[1], "-1");
@@ -215,7 +216,7 @@ fn latest_click_wins_and_replayed_id_is_ignored() {
     assert_eq!(draft, locale::text(false, "draft.travel_alt"));
     send("1", "ask");
     for _ in 0..5 {
-        adapter.poll(dir.path()).unwrap();
+        adapter.poll(dir.path(), &mut memory).unwrap();
     }
     assert!(adapter.pending.is_none());
     assert_eq!(
@@ -227,11 +228,12 @@ fn latest_click_wins_and_replayed_id_is_ignored() {
         sample("3", "ask", &draft, &[("travel", "Travel")]).as_bytes(),
     )
     .unwrap();
-    assert!(wait_for_response(&mut adapter, dir.path(), "3").starts_with("3\n0\n"));
+    assert!(wait_for_response(&mut adapter, &mut memory, dir.path(), "3").starts_with("3\n0\n"));
 }
 
 #[test]
 fn blocked_provider_expires_locally() {
+    let mut memory = Memory::open(":memory:").unwrap();
     let dir = tempfile::tempdir().unwrap();
     let (outgoing, _unavailable) = mpsc::sync_channel(0);
     let (_sender, incoming) = mpsc::channel();
@@ -239,22 +241,24 @@ fn blocked_provider_expires_locally() {
         world: world::World::default(),
         seen: HashSet::new(),
         pending: None,
+        awaiting_receipt: VecDeque::new(),
         english: true,
         outgoing,
         incoming,
     };
     let body = sample("77", "ask", "Trade", &[("barter", "Trade")]);
     publish(&dir.path().join("request.txt"), body.as_bytes()).unwrap();
-    adapter.poll(dir.path()).unwrap();
+    adapter.poll(dir.path(), &mut memory).unwrap();
     Arc::get_mut(&mut adapter.pending.as_mut().unwrap().job)
         .unwrap()
         .deadline = Instant::now();
-    let response = wait_for_response(&mut adapter, dir.path(), "77");
+    let response = wait_for_response(&mut adapter, &mut memory, dir.path(), "77");
     assert!(response.starts_with("77\n0\n"));
 }
 
 #[test]
 fn changed_options_require_a_new_id() {
+    let mut memory = Memory::open(":memory:").unwrap();
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("request.txt");
     let mut adapter = Adapter::new(mock(), false, None);
@@ -263,14 +267,14 @@ fn changed_options_require_a_new_id() {
         sample("41", "ask", "Trade", &[("barter", "Trade")]).as_bytes(),
     )
     .unwrap();
-    adapter.poll(dir.path()).unwrap();
+    adapter.poll(dir.path(), &mut memory).unwrap();
     publish(
         &source,
         sample("41", "ask", "Trade", &[("travel", "Travel")]).as_bytes(),
     )
     .unwrap();
     for _ in 0..3 {
-        adapter.poll(dir.path()).unwrap();
+        adapter.poll(dir.path(), &mut memory).unwrap();
     }
     assert!(adapter.pending.is_none());
     assert!(!dir.path().join("response.txt").exists());
@@ -279,7 +283,7 @@ fn changed_options_require_a_new_id() {
         sample("42", "ask", "Trade", &[("travel", "Travel")]).as_bytes(),
     )
     .unwrap();
-    assert!(wait_for_response(&mut adapter, dir.path(), "42").starts_with("42\n-1\n"));
+    assert!(wait_for_response(&mut adapter, &mut memory, dir.path(), "42").starts_with("42\n-1\n"));
 }
 
 #[test]
@@ -401,4 +405,159 @@ fn item_action_text_never_selects_an_option_by_substring() {
         Some(0)
     );
     assert_eq!(route::select(&request("ask", "Travel", &topics)), Some(2));
+}
+
+fn identified(id: &str, kind: &str, query: &str, instance: &str) -> String {
+    format!(
+        "{}social.v1 {} 70 50 50 0 50 50 -\ninstance.v1 {}\n",
+        sample(id, kind, query, &[]),
+        hex("darvame hleran"),
+        hex(instance)
+    )
+}
+
+#[test]
+fn voiced_and_displayed_turns_share_only_the_confirmed_instance_and_slot() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path();
+    let mut memory = Memory::open(":memory:")?;
+    let mut adapter = Adapter::new(mock(), false, None);
+    let actor = crate::connectors::morrowind::memory_key("darvame hleran", Some("0x10"));
+    let other = crate::connectors::morrowind::memory_key("darvame hleran", Some("0x11"));
+    memory.remember_turn(&actor, "I arrived on a ship.", "Welcome.")?;
+    memory.remember_turn(&other, "private", "unrelated")?;
+    memory.save("before")?;
+    let query = "My boat is called Moonlight.";
+    publish(
+        &path.join("request.txt"),
+        identified("12-7", "ask", query, "0x10").as_bytes(),
+    )?;
+    adapter.poll(path, &mut memory)?;
+    let history = &adapter.pending.as_ref().unwrap().job.history;
+    assert_eq!(
+        history,
+        &[("I arrived on a ship.".to_string(), "Welcome.".to_string())]
+    );
+    let response = wait_for_response(&mut adapter, &mut memory, path, "12-7");
+    let reply = decode(response.lines().nth(2).unwrap(), 2048).unwrap();
+    assert!(!reply.is_empty());
+    adapter.receipt("12-6", &mut memory)?;
+    assert_eq!(memory.recent_turns(&actor)?.len(), 1);
+    adapter.receipt("12-7", &mut memory)?;
+    adapter.receipt("12-7", &mut memory)?;
+    assert_eq!(memory.recent_turns(&actor)?.len(), 2);
+    assert_eq!(memory.last_turn(&actor)?, Some((query.to_owned(), reply)));
+    memory.save("after")?;
+    memory.load_checkpoint(Some("before"))?;
+    adapter.reset(path, "h1-before")?;
+    adapter.poll(path, &mut memory)?;
+    assert!(adapter.pending.is_none());
+    assert_eq!(memory.recent_turns(&actor)?.len(), 1);
+    publish(
+        &path.join("request.txt"),
+        identified("12-8", "ask", "Unseen", "0x11").as_bytes(),
+    )?;
+    adapter.poll(path, &mut memory)?;
+    assert_eq!(
+        adapter.pending.as_ref().unwrap().job.history,
+        vec![("private".to_owned(), "unrelated".to_owned())]
+    );
+    wait_for_response(&mut adapter, &mut memory, path, "12-8");
+    memory.load_checkpoint(Some("after"))?;
+    adapter.receipt("12-8", &mut memory)?;
+    assert_eq!(memory.recent_turns(&other)?.len(), 1);
+    assert_eq!(memory.recent_turns(&actor)?.len(), 2);
+    memory.load_checkpoint(None)?;
+    adapter.reset(path, "h1-empty")?;
+    assert!(memory.last_turn(&actor)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn drafts_rewrites_and_unbound_requests_do_not_create_shared_turns() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path();
+    let mut adapter = Adapter::new(mock(), false, None);
+    let mut memory = Memory::open(":memory:")?;
+    let key = crate::connectors::morrowind::memory_key("darvame hleran", Some("0x1"));
+    memory.remember_turn(&key, "private", "history")?;
+    for (n, kind) in ["preview", "click", "rewrite", "ask"].iter().enumerate() {
+        let id = format!("13-{n}");
+        let mut req = identified(&id, kind, "Hello", "0x1");
+        if *kind == "ask" {
+            req.truncate(req.find("instance.v1").unwrap());
+        }
+        publish(&path.join("request.txt"), req.as_bytes())?;
+        adapter.poll(path, &mut memory)?;
+        assert_eq!(
+            adapter.pending.as_ref().unwrap().job.history.len(),
+            usize::from(*kind == "rewrite")
+        );
+        wait_for_response(&mut adapter, &mut memory, path, &id);
+        adapter.receipt(&id, &mut memory)?;
+        assert!(adapter.awaiting_receipt.is_empty());
+    }
+    assert_eq!(memory.recent_turns(&key)?.len(), 1);
+    assert!(memory.recent_turns("darvame hleran")?.is_empty());
+    let body = identified("14-1", "ask", "Hello", "0x11");
+    for invalid in [
+        identified("14-2", "ask", "Hello", ""),
+        identified("14-3", "ask", "Hello", "\n"),
+        format!("{body}instance.v1 61\n"),
+    ] {
+        assert!(Request::parse(&invalid).is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_delayed_receipt_survives_the_next_publication_but_not_a_load() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path();
+    let mut memory = Memory::open(":memory:")?;
+    let mut adapter = Adapter::new(mock(), false, None);
+    for id in ["91-1", "91-2", "91-3"] {
+        publish(
+            &path.join("request.txt"),
+            identified(id, "ask", "Hello", "0x20").as_bytes(),
+        )?;
+        wait_for_response(&mut adapter, &mut memory, path, id);
+    }
+    let actor = crate::connectors::morrowind::memory_key("darvame hleran", Some("0x20"));
+    for id in ["91-1", "91-1", "91-2"] {
+        adapter.receipt(id, &mut memory)?;
+    }
+    assert_eq!(memory.recent_turns(&actor)?.len(), 2);
+    adapter.reset(path, "h1-99")?;
+    adapter.receipt("91-3", &mut memory)?;
+    assert_eq!(memory.recent_turns(&actor)?.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn standalone_uses_display_marker_and_forgets_on_engine_clear() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path();
+    let mut connection = Connection {
+        dir: path.into(),
+        adapter: Adapter::new(mock(), false, None),
+        _lock: fs::File::create(path.join("lock"))?,
+    };
+    let mut stamp = String::new();
+    let mut memory = Memory::open(":memory:")?;
+    publish(
+        &path.join("request.txt"),
+        identified("52-4", "ask", "Hello", "0x50").as_bytes(),
+    )?;
+    wait_for_response(&mut connection.adapter, &mut memory, path, "52-4");
+    let actor = crate::connectors::morrowind::memory_key("darvame hleran", Some("0x50"));
+    assert!(memory.last_turn(&actor)?.is_none());
+    publish(&path.join("displayed.txt"), b"52-4\n")?;
+    connection.standalone(&mut memory, &mut stamp)?;
+    assert_eq!(memory.recent_turns(&actor)?.len(), 1);
+    publish(&path.join("reset.txt"), b"15\n")?;
+    connection.standalone(&mut memory, &mut stamp)?;
+    assert!(memory.last_turn(&actor)?.is_none());
+    assert!(connection.adapter.pending.is_none());
+    Ok(())
 }

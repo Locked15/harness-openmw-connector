@@ -121,7 +121,7 @@ local function handleGetNpcInfo(msg)
         return
     end
     local npc = activeNpcs[data.npcId]
-    if not npc then
+    if not npc or (harnessSession and data.instanceId ~= nil and data.instanceId ~= npc.id) then
         respond('GetNpcInfo', msg.id, { error = 'not_found' })
         return
     end
@@ -132,6 +132,7 @@ local function handleGetNpcInfo(msg)
     end
     respond('GetNpcInfo', msg.id, {
         objectId = info.objectId,
+        instanceId = harnessSession and npc.id or nil,
         name = info.name,
         race = info.race,
         sex = info.sex,
@@ -148,7 +149,7 @@ local function handleSpeech(msg)
     if type(data.text) ~= 'string' or #data.text > 2048 then return end
     if type(data.durationSec) ~= 'number' or not (data.durationSec > 0 and data.durationSec <= 60) then return end
     local npc = activeNpcs[data.npcId]
-    if not npc then return end
+    if not npc or (harnessSession and (data.instanceId ~= npc.id or npc.enabled == false)) then return end
     if not playerObject or npc.cell ~= playerObject.cell or types.Actor.isDead(npc) then return end
     local a, b = npc.position, playerObject.position
     if (a.x-b.x)^2 + (a.y-b.y)^2 + (a.z-b.z)^2 >= (15*70)^2 then return end
@@ -170,6 +171,7 @@ local function handleSpeech(msg)
         end
         playerObject:sendEvent('ZdorpgShowSpeech', {
             npcName = npcName,
+            instanceId = harnessSession and npc.id or nil,
             text = data.text,
             animate = okSay,
             durationSec = data.durationSec,
@@ -177,7 +179,7 @@ local function handleSpeech(msg)
         })
         if harnessSession then
             -- Dispatch receipt only. OpenMW does not confirm audible output here.
-            respond('HarnessReceipt', msg.id, {npcId = data.npcId, audio = okSay})
+            respond('HarnessReceipt', msg.id, {npcId = data.npcId, instanceId = npc.id, audio = okSay})
         end
     end
 end
@@ -228,9 +230,9 @@ local function refreshActors()
     end
 end
 
-local function actionResult(id, npcId, err, moving, displacement, evidence)
+local function actionResult(id, npcId, err, moving, displacement, evidence, instanceId)
     respond('HarnessActionResult', id, {
-        npcId = npcId, sessionId = harnessSession, error = err,
+        npcId = npcId, instanceId = instanceId, sessionId = harnessSession, error = err,
         followsPlayer = moving or false, displacementMeters = displacement, stopEvidence = evidence,
     })
 end
@@ -252,7 +254,7 @@ local function clearFollower(reason, displacement)
     local f = follower
     follower = nil
     if not f then return end
-    if f.pending and reason then actionResult(f.pending, f.npcId, reason, false, displacement) end
+    if f.pending and reason then actionResult(f.pending, f.npcId, reason, false, displacement, nil, f.instanceId) end
     if f.npc:isValid() then
         f.npc:sendEvent('HarnessEndFollow', {sessionId = harnessSession, owner = f.owner})
     end
@@ -341,7 +343,10 @@ end
 local function handleAction(msg)
     local data = type(msg.data) == 'table' and msg.data or {}
     local id = type(data.npcId) == 'string' and data.npcId or ''
-    local function reject(reason) actionResult(msg.id, id, reason) end
+    local function reject(reason)
+        local actor = activeNpcs[id]
+        actionResult(msg.id, id, reason, false, nil, nil, actor and actor.id)
+    end
     if data.sessionId ~= harnessSession then return reject('wrong_session') end
     local view = snapshot
     local now = core.getRealTime()
@@ -350,7 +355,9 @@ local function handleAction(msg)
     end
     snapshot = nil
     local npc = view.actors[id]
-    if not eligible(npc, view.cell) then return reject('unavailable') end
+    if not eligible(npc, view.cell) or (data.instanceId ~= nil and data.instanceId ~= npc.id) then
+        return reject('unavailable')
+    end
     if not npc:hasScript('scripts/zdorpgai/follow.lua') then return reject('disabled') end
     local stop = msg.type == 'HarnessStop'
     if stop then
@@ -371,7 +378,7 @@ local function handleAction(msg)
             if facts[key] ~= value then return reject('facts_changed') end
         end
         if not willing(facts, agreement.reason) then return reject('unwilling') end
-        follower = {npc = npc, npcId = id, owner = msg.id, cell = view.cell}
+        follower = {npc = npc, npcId = id, instanceId = npc.id, owner = msg.id, cell = view.cell}
     end
     follower.pending, follower.stop, follower.deadline = msg.id, stop, now + 4
     npc:sendEvent('HarnessMove', {
@@ -411,7 +418,7 @@ local function onMovement(data)
         end
         f.resumePackage = data.resumePackage
     end
-    actionResult(f.pending, f.npcId, nil, data.followsPlayer, meters, data.stopEvidence)
+    actionResult(f.pending, f.npcId, nil, data.followsPlayer, meters, data.stopEvidence, f.instanceId)
     f.pending, f.deadline = nil, core.getRealTime() + 30
     if f.stop then follower = nil end
 end
@@ -452,7 +459,7 @@ local function handleGetCharactersWhoHear(msg)
     end
     local characters = {}
     for id, npc in pairs(activeNpcs) do
-        if id ~= characterId and npc.cell == speaker.cell then
+        if id ~= characterId and npc.cell == speaker.cell and (not harnessSession or npc.enabled ~= false) then
             local okDead, isDead = pcall(types.Actor.isDead, npc)
             if okDead and not isDead then
                 local okNpc, npcPos = pcall(function() return npc.position end)
@@ -464,6 +471,7 @@ local function handleGetCharactersWhoHear(msg)
                     if distSq < hearingRangeSq then
                         local entry = {characterId = id, distanceMeters = math.sqrt(distSq) / 70}
                         if harnessSession then
+                            entry.instanceId = npc.id
                             local ok, record = pcall(types.NPC.record, npc)
                             if ok and record then entry.name = record.name end
                         end
@@ -478,7 +486,8 @@ local function handleGetCharactersWhoHear(msg)
     table.sort(characters, function(a, b) return a.distanceMeters < b.distanceMeters end)
     if msg.type == 'HarnessSnapshot' and snapshot and type(data.followNpcId) == 'string' then
         local npc = snapshot.actors[data.followNpcId]
-        if npc and npc:hasScript('scripts/zdorpgai/follow.lua') then
+        if npc and (data.instanceId == nil or data.instanceId == npc.id)
+            and npc:hasScript('scripts/zdorpgai/follow.lua') then
             for _, entry in ipairs(characters) do
                 if entry.characterId == data.followNpcId and entry.distanceMeters < 15 then
                     -- Only the actor-local script can inspect its live package stack.
@@ -515,12 +524,13 @@ local function processIncomingMessage(msg)
         for _, other in ipairs(world.activeActors) do
             if other ~= npc and other.recordId == data.npcId then return end
         end
-        if data.sessionId==harnessSession and playerObject and npc and npc:isValid()
+        if data.sessionId==harnessSession and playerObject and npc and npc:isValid() and data.instanceId == npc.id
             and npc.enabled and playerObject.cell==npc.cell and not types.Actor.isDead(npc)
             and not types.Actor.isDead(playerObject) and not core.isWorldPaused()
             and (npc.position-playerObject.position):length()<220
             and types.NPC.record(npc).servicesOffered.Barter then
-            playerObject:sendEvent('HarnessBarter',{sessionId=harnessSession, target=npc, ticket=data.ticket})
+            playerObject:sendEvent('HarnessBarter',{sessionId=harnessSession, target=npc,
+                instanceId=npc.id, ticket=data.ticket})
         end
     elseif harnessSession and msg.type == 'HarnessStatus' then
         local text = msg.data and msg.data.text
@@ -661,8 +671,12 @@ local function onInput(data)
         or data.playerId ~= playerObject.recordId then return end
     if data.kind == 'HarnessPress' and not inputHeld then
         if core.isWorldPaused() or types.Actor.isDead(playerObject) then return end
+        refreshActors()
+        local target = activeNpcs[data.npcId]
+        if data.npcId and not target then return end
+        if data.instanceId ~= nil and (not target or data.instanceId ~= target.id) then return end
         inputHeld = true
-        publish('HarnessPress', {npcId = data.npcId, playerId = data.playerId})
+        publish('HarnessPress', {npcId = data.npcId, playerId = data.playerId, instanceId = target and target.id})
     elseif inputHeld and data.kind == 'HarnessHeld' then
         publish('HarnessHeld', {playerId = data.playerId})
     elseif inputHeld and (data.kind == 'HarnessRelease' or data.kind == 'HarnessCancel') then
@@ -728,6 +742,10 @@ print('[ZDORPG] Global script loaded')
 return {
     engineHandlers = {
         onUpdate = onUpdate,
+        onNewGame = function()
+            checkpoint = nil
+            publish('HarnessNewGame', {})
+        end,
         onSave = onSave,
         onLoad = onLoad,
         onPlayerAdded = onPlayerAdded,
@@ -740,7 +758,12 @@ return {
             if harnessSession and data.sessionId==harnessSession and playerObject
                 and data.player==playerObject and type(data.hex)=='string'
                 and #data.hex<=2048 and data.hex:match('^%x+$') and not inputHeld then
-                publish('HarnessFreeLine',{sessionId=harnessSession,hex=data.hex,npcId=data.npcId})
+                refreshActors()
+                local npc = activeNpcs[data.npcId]
+                if data.npcId and (not npc or npc.cell ~= playerObject.cell or types.Actor.isDead(npc)) then return end
+                if data.instanceId ~= (npc and npc.id) then return end
+                publish('HarnessFreeLine',{sessionId=harnessSession,hex=data.hex,npcId=data.npcId,
+                    instanceId=npc and npc.id})
             end
         end,
         HarnessInput = onInput,

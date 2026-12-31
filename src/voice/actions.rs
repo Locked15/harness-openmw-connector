@@ -136,8 +136,9 @@ impl Client {
         turn.npc = id;
         turn.mark(1);
         let id = if intent == Intent::Follow {
-            let request =
+            let mut request =
                 json!({"characterId":self.player,"maxDistanceMeters":15,"followNpcId":turn.npc});
+            turn.bind(&mut request);
             self.deadline = Instant::now() + Duration::from_secs(2);
             self.send("HarnessSnapshot", request)?
         } else {
@@ -159,14 +160,18 @@ impl Client {
             }
             return self.cancel();
         }
-        let people = snapshot(data);
+        let view = snapshot(data);
+        let people = &view.people;
         let turn = self.turn.as_ref().unwrap();
+        if !turn.still_present(&view) {
+            return self.cancel();
+        }
         let Some((id, label, distance)) = people.iter().find(|c| c.0 == turn.npc) else {
             return self.cancel();
         };
         if !turn.candidates.iter().any(|c| &c.0 == id && &c.1 == label)
             || turn.aim != self.aim
-            || parse(&turn.question, &people, turn.aim.as_deref())
+            || parse(&turn.question, people, turn.aim.as_deref())
                 != Command::Request(intent, id.clone())
         {
             return self.cancel();
@@ -180,6 +185,7 @@ impl Client {
         };
         let mut payload =
             json!({"npcId":id,"snapshotId":snapshot_id,"sessionId":self.channel.session_id()});
+        turn.bind(&mut payload);
         if intent == Intent::Follow {
             let phrase = normalized(&turn.question);
             let Some((_, Intent::Follow, request)) = instruction(&phrase) else {
@@ -208,6 +214,9 @@ impl Client {
         intent: Intent,
         epoch: u64,
     ) -> Result<()> {
+        if !super::target::same_instance(&msg.data, self.turn.as_ref().unwrap().instance()) {
+            return self.cancel();
+        }
         if intent == Intent::Follow
             && msg.data["sessionId"] == self.channel.session_id()
             && msg.data["npcId"] == self.turn.as_ref().unwrap().npc
@@ -586,6 +595,86 @@ mod agreement_tests {
             .iter()
             .filter(|m| matches!(m.kind.as_str(), "HarnessFollow" | "HarnessStop"))
             .collect()
+    }
+
+    fn with_instance(id: &str) -> Value {
+        let mut view = scene(facts());
+        view["characters"][1]["instanceId"] = json!(id);
+        view
+    }
+
+    #[test]
+    fn replacement_is_rejected_at_selection_revalidation_and_dispatch() {
+        let (mut client, _) = request(HELP, "en");
+        let aim = json!({"npcId":"fargoth","instanceId":"0x1"});
+        for initial in [with_instance("0x2"), scene(facts())] {
+            client
+                .begin_aimed(Instant::now(), None, HELP.into(), &aim)
+                .unwrap();
+            let id = client.channel.queue.back().unwrap().id;
+            reply(&mut client, "GetCharactersWhoHear", id, initial);
+            assert!(client.turn.is_none());
+        }
+        for kind in ["HarnessSnapshot", "GetCharactersWhoHear"] {
+            client
+                .begin_aimed(Instant::now(), None, HELP.into(), &aim)
+                .unwrap();
+            let id = client.channel.queue.back().unwrap().id;
+            reply(
+                &mut client,
+                "GetCharactersWhoHear",
+                id,
+                with_instance("0x1"),
+            );
+            let request = client.channel.queue.back().unwrap();
+            assert_eq!(request.data["instanceId"], "0x1");
+            let id = request.id;
+            if kind == "GetCharactersWhoHear" {
+                client.waiting = Some(Waiting::Validate(id));
+            }
+            reply(&mut client, kind, id, with_instance("0x2"));
+            assert!(client.turn.is_none() && actions(&client).is_empty());
+        }
+    }
+
+    #[test]
+    fn only_a_matching_receipt_can_attach_a_turn_to_one_instance() {
+        use crate::connectors::morrowind::memory_key;
+        let (mut client, _) = request(HELP, "en");
+        let key = memory_key("fargoth", Some("@0x1"));
+        for instance in [None, Some("@0x2"), Some("@0x1")] {
+            client.begin(Instant::now(), None, HELP.into()).unwrap();
+            let id = client.channel.queue.back().unwrap().id;
+            reply(
+                &mut client,
+                "GetCharactersWhoHear",
+                id,
+                with_instance("@0x1"),
+            );
+            let turn = client.turn.as_mut().unwrap();
+            turn.answer = "OK".into();
+            let mut data = json!({"npcId":"fargoth"});
+            turn.bind(&mut data);
+            assert_eq!(data["instanceId"], "@0x1");
+            client.waiting = Some(Waiting::Receipt(id));
+            match instance {
+                Some(id) => data["instanceId"] = json!(id),
+                None => {
+                    data.as_object_mut().unwrap().remove("instanceId");
+                }
+            }
+            reply(&mut client, "HarnessReceipt", id, data);
+            let accepted = instance == Some("@0x1");
+            assert_eq!(client.memory.last_turn(&key).unwrap().is_some(), accepted);
+            assert!(client.memory.last_turn("fargoth").unwrap().is_none());
+            assert!(
+                client
+                    .memory
+                    .last_turn(&memory_key("fargoth", Some("@0x2")))
+                    .unwrap()
+                    .is_none()
+            );
+        }
     }
 
     #[test]
