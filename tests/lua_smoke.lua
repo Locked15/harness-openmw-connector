@@ -18,7 +18,7 @@ package.loaded['openmw.types'] = {
         isDead = function() return false end
     }
 }
-package.loaded['openmw.core'] = {sound={say=function(path, actor)
+package.loaded['openmw.core'] = {getRealTime=os.clock,sound={say=function(path, actor)
     assert(actor == npc)
     table.insert(audio,path)
 end}}
@@ -61,7 +61,11 @@ if arg[1]=='--live' then
             local before=mod.engineHandlers.onSave().currentSessionId
             poll()
             if before~=mod.engineHandlers.onSave().currentSessionId then
-                mod.eventHandlers.ZdorpgTargetChanged({playerId='player',npcId=npc.recordId})
+                local session = mod.engineHandlers.onSave().currentSessionId
+                mod.eventHandlers.ZdorpgTargetChanged({
+                    playerId='player', npcId=npc.recordId,
+                    sessionId=session:sub(1,3)=='h1-' and session or nil,
+                })
             end
             if content:find(pattern,1,true) then return end
             os.execute('sleep 0.03')

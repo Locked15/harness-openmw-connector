@@ -1,9 +1,12 @@
 -- Project Harness, 2026-12-31: refresh aim on handshake and use global audio only.
+-- Project Harness, 2026-12-31: gate push-to-talk and HUD by session.
 -- ZDORPG Player Script
 -- Handles raycasting for NPC target detection, voice playback, HUD speech
 
 local camera = require('openmw.camera')
 local core = require('openmw.core')
+local input = require('openmw.input')
+local interfaces = require('openmw.interfaces')
 local nearby = require('openmw.nearby')
 local self = require('openmw.self')
 local types = require('openmw.types')
@@ -18,6 +21,9 @@ local frameCounter = 0
 local lastTargetId = nil
 local speechHideTime = nil
 local listeningHideTime = nil
+local session = nil
+local armed = false
+local lastPulse, heldCell
 
 -- Typewriter animation state
 local DEFAULT_CHARS_PER_SEC = 18
@@ -79,8 +85,10 @@ local function checkTarget()
         core.sendGlobalEvent('ZdorpgTargetChanged', {
             playerId = self.object.recordId,
             npcId = targetId,
+            sessionId = session,
         })
     end
+    return targetId
 end
 
 -------------------------------------------------------------------------------
@@ -222,11 +230,63 @@ local function hideListening()
     setListeningText('')
 end
 
+local function clearHud()
+    destroyElements()
+    stopSpeechAnim()
+    speechHideTime = nil
+    listeningHideTime = nil
+end
+
+local function sendInput(kind, target)
+    core.sendGlobalEvent('HarnessInput', {
+        sessionId = session,
+        kind = kind,
+        playerId = self.object.recordId,
+        npcId = target,
+    })
+end
+
+local function cancelInput()
+    if lastPulse then
+        sendInput('HarnessCancel')
+        hideListening()
+    end
+    lastPulse, heldCell, armed = nil, nil, false
+end
+
+local function updateInput()
+    if not session then return end
+    local now = core.getRealTime()
+    -- OpenMW has no window focus getter. A stalled frame stream must not
+    -- turn into a delayed release after the native capture timeout.
+    if core.isWorldPaused() or not self:isActive() or not interfaces.UI
+        or interfaces.UI.getMode() or types.Actor.isDead(self.object)
+        or input.isAltPressed() or input.isSuperPressed() or input.isCtrlPressed()
+        or (lastPulse and (heldCell ~= self.object.cell or now - lastPulse >= 1.2)) then
+        cancelInput()
+        return
+    end
+    if not input.isKeyPressed(input.KEY.V) then
+        if lastPulse then sendInput('HarnessRelease') end
+        lastPulse, heldCell, armed = nil, nil, true
+    elseif armed then
+        armed = false
+        local ok, target = pcall(checkTarget)
+        if not ok then return end
+        lastPulse, heldCell = now, self.object.cell
+        sendInput('HarnessPress', target)
+    elseif lastPulse and now - lastPulse >= 0.25 then
+        lastPulse = now
+        sendInput('HarnessHeld')
+    end
+end
+
 -------------------------------------------------------------------------------
 -- Engine handlers
 -------------------------------------------------------------------------------
 
 local function onFrame(dt)
+    updateInput()
     -- Typewriter animation (UTF-8 aware)
     if speechAnimText then
         local numChars = #speechAnimCharOffsets
@@ -261,6 +321,7 @@ end
 -------------------------------------------------------------------------------
 
 local function onShowSpeech(data)
+    if data.sessionId ~= session then return end
     local duration = data.durationSec or (data.persistent and 9999 or nil)
     showSpeech(data.npcName or '???', data.text or '', data.animate, duration)
 end
@@ -271,6 +332,24 @@ end
 
 local function onShowListening(data)
     showListening(data.text)
+end
+
+local function refreshSession(data)
+    session = data.sessionId
+    lastPulse, heldCell, armed = nil, nil, false
+    lastTargetId = nil
+    clearHud()
+end
+
+local function onStatus(data)
+    if not session or data.sessionId ~= session then return end
+    if data.text == '' then
+        hideListening()
+    else
+        setListeningText(data.text)
+        -- Avoid a permanent indicator if the native process disappears.
+        listeningHideTime = core.getRealTime() + 35
+    end
 end
 
 local function onHideListening(data)
@@ -286,23 +365,17 @@ end
 -------------------------------------------------------------------------------
 
 local function onSave()
-    destroyElements()
-    stopSpeechAnim()
-    speechHideTime = nil
-    listeningHideTime = nil
+    clearHud()
     return {
         lastTargetId = lastTargetId,
     }
 end
 
 local function onLoad(data)
+    refreshSession({})
     if data then
         lastTargetId = data.lastTargetId
     end
-    destroyElements()
-    stopSpeechAnim()
-    speechHideTime = nil
-    listeningHideTime = nil
 end
 
 -------------------------------------------------------------------------------
@@ -318,7 +391,11 @@ return {
         onLoad = onLoad,
     },
     eventHandlers = {
-        HarnessRefreshTarget = function() lastTargetId = nil end,
+        HarnessRefreshTarget = refreshSession,
+        HarnessStatus = onStatus,
+        HarnessInterrupt = function(data)
+            if session and data.sessionId == session then clearHud() end
+        end,
         ZdorpgShowSpeech = onShowSpeech,
         ZdorpgHideSpeech = onHideSpeech,
         ZdorpgShowListening = onShowListening,

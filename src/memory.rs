@@ -161,6 +161,21 @@ impl Memory {
         tx.commit()
     }
 
+    /// An unknown checkpoint must not inherit the previous world's live branch.
+    pub fn load_checkpoint(&mut self, checkpoint: Option<&str>) -> Result<()> {
+        if let Some(slot) = checkpoint {
+            match self.restore(slot) {
+                Ok(()) => return Ok(()),
+                Err(rusqlite::Error::QueryReturnedNoRows) => (),
+                Err(error) => return Err(error),
+            }
+        }
+        self.db
+            .execute("DELETE FROM visibility WHERE slot=''", [])?;
+        self.epoch += 1;
+        Ok(())
+    }
+
     pub fn restore(&mut self, slot: &str) -> Result<()> {
         let tx = self.db.transaction()?;
         tx.query_row(

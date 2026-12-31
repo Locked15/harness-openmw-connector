@@ -10,8 +10,10 @@ import warnings
 def save(base, name, value):
     if not re.fullmatch(r"[a-zA-Z0-9_-]+", name):
         raise ValueError("Invalid key name")
-    if not value or not value.isascii() or any(not 33 <= ord(c) <= 126 for c in value):
+    if not value or len(value)>4096 or not value.isascii() or any(not 33 <= ord(c) <= 126 for c in value):
         raise ValueError("Expected a single non-empty token")
+    if any(p.is_symlink() for p in (base, *base.parents)):
+        raise PermissionError("Expected a path without symbolic links")
     base.mkdir(mode=0o700, parents=True, exist_ok=True)
     if base.is_symlink() or base.stat().st_uid != os.getuid() or base.stat().st_mode & 0o077:
         raise PermissionError("Expected a private key directory (0700)")

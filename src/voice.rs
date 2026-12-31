@@ -1,0 +1,566 @@
+//! Interactive client. Only the event loop owns the game channel and the microphone.
+mod target;
+mod worker;
+mod world;
+
+use crate::{
+    audio::Capture,
+    director::Slots,
+    ipc::{Channel, Event, Message, Tail, publish},
+    memory::Memory,
+    providers::{Profile, Provider},
+    replay::{Result, new_session},
+};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::BufRead,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant},
+};
+use target::{Choice, choose, snapshot};
+use worker::{Candidate, Job, Output, Worker};
+
+const IPC: &str = "zdorpgai_to_mod.txt";
+const RPC_LIMIT: Duration = Duration::from_secs(5);
+
+struct Hold {
+    device: Option<Capture>,
+    aim: Option<String>,
+    since: Instant,
+    pulse: Instant,
+}
+impl Hold {
+    fn expired(&self) -> bool {
+        (self.device.is_some() && !crate::audio::game_active())
+            || self.pulse.elapsed() >= Duration::from_millis(1200)
+            || self.since.elapsed() >= Duration::from_secs(30)
+    }
+}
+
+struct Turn {
+    id: u64,
+    start: Instant,
+    aim: Option<String>,
+    candidates: Vec<Candidate>,
+    pcm: Option<Vec<i16>>,
+    question: String,
+    npc: String,
+    answer: String,
+    clip: Option<(Vec<u8>, f64)>,
+    // t1, t2, t4, t5, t6 are cumulative times since release.
+    stages: [u128; 5],
+}
+impl Turn {
+    fn mark(&mut self, step: usize) {
+        self.stages[step] = self.start.elapsed().as_micros();
+    }
+}
+enum Waiting {
+    List(u64),
+    Model,
+    Validate(u64),
+    Receipt(u64),
+}
+
+struct Client {
+    root: PathBuf,
+    channel: Channel,
+    worker: Worker,
+    memory: Memory,
+    slots: Slots,
+    origin: Instant,
+    player: Option<String>,
+    aim: Option<String>,
+    last: Option<String>,
+    hold: Option<Hold>,
+    turn: Option<Turn>,
+    waiting: Option<Waiting>,
+    deadline: Instant,
+    connected: bool,
+    dirty: bool,
+    microphone: bool,
+    live: bool,
+}
+fn session() -> Channel {
+    Channel::new(&format!("h1-{}", new_session()))
+}
+fn actor_id(value: &Value) -> Option<String> {
+    value
+        .as_str()
+        .filter(|s| !s.trim().is_empty() && s.len() <= 128 && !s.chars().any(char::is_control))
+        .map(String::from)
+}
+
+impl Client {
+    fn send(&mut self, kind: &str, data: Value) -> Result<u64> {
+        self.dirty = true;
+        Ok(self.channel.send(kind, data)?)
+    }
+    fn flush(&mut self) -> Result<()> {
+        if self.dirty {
+            self.channel.write(&self.root.join(IPC))?;
+            self.dirty = false;
+        }
+        Ok(())
+    }
+    fn status(&mut self, text: &str) -> Result<()> {
+        self.send("HarnessStatus", json!({"text":text}))?;
+        Ok(())
+    }
+    fn clear(&mut self) {
+        self.hold = None;
+        self.turn = None;
+        self.waiting = None;
+        self.worker.advance();
+        self.channel.queue.clear();
+        self.dirty = true;
+    }
+    fn cancel(&mut self) -> Result<()> {
+        self.clear();
+        if self.connected {
+            self.send("HarnessInterrupt", json!({}))?;
+            self.status("")?;
+        }
+        Ok(())
+    }
+    fn reset_world(&mut self) -> Result<()> {
+        self.clear();
+        self.channel = session();
+        self.player = None;
+        self.aim = None;
+        self.last = None;
+        self.connected = false;
+        self.deadline = Instant::now() + Duration::from_secs(30);
+        self.memory.load_checkpoint(None)?;
+        Ok(())
+    }
+    fn press(&mut self, data: &Value) -> Result<()> {
+        if self.player.is_none() || data["playerId"].as_str() != self.player.as_deref() {
+            return Ok(());
+        }
+        self.cancel()?;
+        if self.live && !self.microphone {
+            return self.status("Текстовый режим");
+        }
+        let device = if self.microphone {
+            if !crate::audio::game_active() {
+                eprintln!("OpenMW foreground check failed");
+                return self.status("Требуется активное окно OpenMW");
+            }
+            match Capture::start() {
+                Ok(c) => Some(c),
+                Err(message) => {
+                    eprintln!("{message}");
+                    return self.status("Микрофон недоступен");
+                }
+            }
+        } else {
+            None
+        };
+        self.aim = actor_id(&data["npcId"]);
+        let now = Instant::now();
+        self.hold = Some(Hold {
+            device,
+            aim: self.aim.clone(),
+            since: now,
+            pulse: now,
+        });
+        self.status(if self.microphone {
+            "Слушаю…"
+        } else {
+            "Проба без микрофона"
+        })
+    }
+    fn release(&mut self) -> Result<()> {
+        let Some(hold) = self.hold.take() else {
+            return Ok(());
+        };
+        if hold.expired() || hold.aim != self.aim {
+            return self.cancel();
+        }
+        let start = Instant::now();
+        let pcm = match hold.device {
+            Some(c) => match c.finish() {
+                Ok(samples) => samples,
+                Err(message) => {
+                    eprintln!("{message}");
+                    return self.cancel();
+                }
+            },
+            None => vec![1; 1600],
+        };
+        if pcm.is_empty() || pcm.iter().all(|x| *x == 0) {
+            return self.cancel();
+        }
+        self.begin(start, Some(pcm), String::new())
+    }
+    fn begin(&mut self, start: Instant, pcm: Option<Vec<i16>>, question: String) -> Result<()> {
+        if self.player.is_none() {
+            eprintln!("Waiting for player");
+            return Ok(());
+        }
+        let id = self.worker.advance();
+        self.turn = Some(Turn {
+            id,
+            start,
+            aim: self.aim.clone(),
+            candidates: vec![],
+            pcm,
+            question,
+            npc: String::new(),
+            answer: String::new(),
+            clip: None,
+            stages: [0; 5],
+        });
+        self.status("Определяю собеседника…")?;
+        let req = self.request_snapshot()?;
+        self.waiting = Some(Waiting::List(req));
+        Ok(())
+    }
+    fn request_snapshot(&mut self) -> Result<u64> {
+        self.deadline = Instant::now() + RPC_LIMIT;
+        self.send(
+            "GetCharactersWhoHear",
+            json!({"characterId":self.player,"maxDistanceMeters":15}),
+        )
+    }
+    fn submit(&mut self, job: Job) -> Result<()> {
+        let turn = self.turn.as_ref().expect("active turn");
+        if !self.worker.submit(turn.id, job) {
+            eprintln!("Provider queue full");
+            return self.cancel();
+        }
+        self.waiting = Some(Waiting::Model);
+        self.deadline = Instant::now() + Duration::from_secs(35);
+        Ok(())
+    }
+    fn resolve(&mut self) -> Result<()> {
+        let turn = self.turn.as_mut().unwrap();
+        if turn.question.trim().is_empty() || turn.question.len() > 2048 {
+            return self.cancel();
+        }
+        turn.mark(0);
+        match choose(
+            &turn.candidates,
+            &turn.question,
+            turn.aim.as_deref(),
+            self.last.as_deref(),
+        ) {
+            Choice::Chosen(id) => self.address(id),
+            Choice::Ask => {
+                let job = Job::Classify(turn.question.clone(), turn.candidates.clone());
+                self.submit(job)
+            }
+            Choice::Reject => self.cancel(),
+        }
+    }
+    fn address(&mut self, id: String) -> Result<()> {
+        let turn = self.turn.as_mut().unwrap();
+        let Some((_, name, _)) = turn.candidates.iter().find(|c| c.0 == id) else {
+            return self.cancel();
+        };
+        let job = Job::Reply {
+            id: id.clone(),
+            name: name.clone(),
+            question: turn.question.clone(),
+            previous: self.memory.last_turn(&id)?,
+        };
+        turn.npc = id;
+        turn.mark(1);
+        self.status("Обдумываю ответ…")?;
+        self.submit(job)
+    }
+    fn model(
+        &mut self,
+        id: u64,
+        output: std::result::Result<Output, crate::providers::Error>,
+    ) -> Result<()> {
+        let Some(turn) = self.turn.as_mut().filter(|t| t.id == id) else {
+            return Ok(());
+        };
+        match output {
+            Err(e) => {
+                eprintln!("Turn {id} failed ({e})");
+                self.cancel()?;
+                self.status("Ответ недоступен")
+            }
+            Ok(Output::Words(words)) => {
+                turn.question = words;
+                self.resolve()
+            }
+            Ok(Output::Target(npc)) => self.address(npc),
+            Ok(Output::Answer(answer)) => {
+                if answer.trim().is_empty()
+                    || answer.len() > 2048
+                    || answer.contains(['<', '>', '{', '}'])
+                {
+                    return self.cancel();
+                }
+                turn.mark(2);
+                turn.answer = answer.clone();
+                self.submit(Job::Speak(answer))
+            }
+            Ok(Output::Clip(clip)) => {
+                turn.mark(3);
+                turn.clip = clip;
+                let id = self.request_snapshot()?;
+                self.waiting = Some(Waiting::Validate(id));
+                Ok(())
+            }
+        }
+    }
+    fn deliver(&mut self, actors: Vec<Candidate>) -> Result<()> {
+        let turn = self.turn.as_mut().unwrap();
+        if !actors.iter().any(|a| a.0 == turn.npc) || turn.aim != self.aim {
+            return self.cancel();
+        }
+        let mut data = json!({"npcId":turn.npc,"text":turn.answer,"durationSec":5.0});
+        let mut kind = "HarnessSubtitle";
+        if let Some((bytes, seconds)) = turn.clip.take()
+            && seconds > 0.
+            && seconds <= 30.
+            && let Some(file) = self.slots.reserve(
+                self.origin.elapsed(),
+                Duration::from_secs_f64(seconds) + RPC_LIMIT,
+            )
+        {
+            publish(&self.root.join("Sound/zdorpgai_mp3").join(&file), &bytes)?;
+            data["mp3Name"] = json!(file);
+            data["durationSec"] = json!(seconds);
+            kind = "SayMp3File";
+        }
+        self.status("")?;
+        let id = self.send(kind, data)?;
+        self.flush()?;
+        self.turn.as_mut().unwrap().mark(4);
+        self.waiting = Some(Waiting::Receipt(id));
+        self.deadline = Instant::now() + RPC_LIMIT;
+        Ok(())
+    }
+    fn response(&mut self, m: &Message) -> Result<()> {
+        match (&self.waiting, m.kind.as_str()) {
+            (Some(Waiting::List(id)), "GetCharactersWhoHear") if Some(*id) == m.response_to => {
+                let candidates = snapshot(&m.data);
+                let turn = self.turn.as_mut().unwrap();
+                if candidates.is_empty()
+                    || turn
+                        .aim
+                        .as_ref()
+                        .is_some_and(|aim| !candidates.iter().any(|a| a.0 == *aim))
+                {
+                    self.cancel()?;
+                    return self.status("Собеседник не найден");
+                }
+                turn.candidates = candidates;
+                if let Some(pcm) = turn.pcm.take() {
+                    self.status("Распознаю…")?;
+                    self.submit(Job::Transcribe(pcm))
+                } else {
+                    self.resolve()
+                }
+            }
+            (Some(Waiting::Validate(id)), "GetCharactersWhoHear") if Some(*id) == m.response_to => {
+                self.deliver(snapshot(&m.data))
+            }
+            (Some(Waiting::Receipt(id)), "HarnessReceipt") if Some(*id) == m.response_to => {
+                let turn = self.turn.take().unwrap();
+                if m.data["npcId"] != turn.npc || m.data.get("error").is_some() {
+                    return self.cancel();
+                }
+                self.memory
+                    .remember_turn(&turn.npc, &turn.question, &turn.answer)?;
+                self.last = Some(turn.npc);
+                self.waiting = None;
+                println!(
+                    "turn={} t1,t2,t4,t5,t6_us={:?} audio_call={} t7=unmeasured",
+                    turn.id,
+                    turn.stages,
+                    m.data["audio"].as_bool().unwrap_or(false)
+                );
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+    fn event(&mut self, event: Event) -> Result<()> {
+        if matches!(event, Event::Reset) {
+            return self.reset_world();
+        }
+        let n = self.channel.queue.len();
+        let m = self.channel.receive(event);
+        self.dirty |= n != self.channel.queue.len();
+        let Some(m) = m else { return Ok(()) };
+        match m.kind.as_str() {
+            "StartSessionAck" => {
+                self.memory.load_checkpoint(m.data["checkpoint"].as_str())?;
+                self.connected = true;
+                println!("Connected to OpenMW");
+            }
+            "HarnessSave" => {
+                let key = format!("{}-{}", self.channel.session_id(), m.id);
+                if m.data["checkpoint"] == key {
+                    self.memory.save(&key)?;
+                }
+            }
+            "GameSaveLoad" => return self.reset_world(),
+            "PlayerAdded" => self.player = actor_id(&m.data["playerId"]),
+            "CellChange" => {
+                self.last = None;
+                self.aim = None;
+                self.cancel()?;
+            }
+            "TargetChanged"
+                if self.player.is_some()
+                    && m.data["playerId"].as_str() == self.player.as_deref() =>
+            {
+                let next = actor_id(&m.data["npcId"]);
+                if next != self.aim && (self.hold.is_some() || self.turn.is_some()) {
+                    self.cancel()?;
+                }
+                self.aim = next;
+            }
+            "HarnessPress" => self.press(&m.data)?,
+            "HarnessHeld" => {
+                if let Some(h) = &mut self.hold
+                    && !h.expired()
+                {
+                    h.pulse = Instant::now();
+                }
+            }
+            "HarnessRelease" => self.release()?,
+            "HarnessCancel" => self.cancel()?,
+            _ => self.response(&m)?,
+        }
+        Ok(())
+    }
+}
+
+pub fn run(args: &[String]) -> Result<()> {
+    let [dir, log, profile, flags @ ..] = args else {
+        return Err(
+            "run <mod-dir> <openmw.log> <profile.toml> [--live] [--mic] [--en] [--world=<name>]"
+                .into(),
+        );
+    };
+    if flags
+        .iter()
+        .any(|f| !matches!(f.as_str(), "--live" | "--mic" | "--en") && !f.starts_with("--world="))
+    {
+        return Err("unknown run option".into());
+    }
+    let enabled = |option: &str| flags.iter().any(|f| f == option);
+    let microphone = enabled("--mic");
+    if microphone && !cfg!(feature = "microphone") {
+        return Err("rebuild with --features microphone".into());
+    }
+    let live = enabled("--live");
+    let lang = if enabled("--en") { "en" } else { "ru" };
+    let root = PathBuf::from(dir);
+    let log = Path::new(log);
+    if !root.join("zdorpgai.omwscripts").is_file()
+        || !root.join(IPC).is_file()
+        || !(1..=10).all(|n| {
+            root.join(format!("Sound/zdorpgai_mp3/voice_{n:03}.mp3"))
+                .is_file()
+        })
+    {
+        return Err("prepare a dedicated mod profile first".into());
+    }
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(root.join(".harness.lock"))?;
+    lock.try_lock()?;
+    let profile = Profile::parse(&fs::read_to_string(profile)?)?;
+    let provider = Provider::new(profile, live)?;
+    let mut tail = Tail::attach(log)?;
+    let mut worlds = flags.iter().filter_map(|f| f.strip_prefix("--world="));
+    let world = worlds.next();
+    if worlds.next().is_some() {
+        return Err("only one world per client".into());
+    }
+    let (memory, _world_lock) = world::open(world)?;
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let sigint = shutdown.clone();
+    let stopping = shutdown.clone();
+    ctrlc::set_handler(move || sigint.store(true, Ordering::Release))?;
+    let (sender, input) = mpsc::sync_channel(2);
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines().map_while(|line| line.ok()) {
+            let text = line.trim();
+            if text == "/quit" {
+                shutdown.store(true, Ordering::Release);
+                break;
+            }
+            if !text.is_empty() && text.len() <= 2048 && sender.send(text.to_string()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut client = Client {
+        root,
+        channel: session(),
+        worker: Worker::spawn(provider, lang),
+        memory,
+        slots: Slots::default(),
+        origin: Instant::now(),
+        player: None,
+        aim: None,
+        last: None,
+        hold: None,
+        turn: None,
+        waiting: None,
+        deadline: Instant::now() + Duration::from_secs(30),
+        connected: false,
+        dirty: true,
+        microphone,
+        live,
+    };
+    println!(
+        "Harness live={live} microphone={microphone} language={lang}. Type a line, /quit or Ctrl+C."
+    );
+    let result = (|| -> Result<()> {
+        client.flush()?;
+        let mut events = vec![];
+        while !stopping.load(Ordering::Acquire) {
+            tail.poll(log, |e| events.push(e))?;
+            for event in events.drain(..) {
+                client.event(event)?;
+            }
+            if !client.connected && Instant::now() >= client.deadline {
+                return Err("OpenMW handshake timeout".into());
+            }
+            if client.hold.as_ref().is_some_and(Hold::expired)
+                || client.waiting.is_some() && Instant::now() >= client.deadline
+            {
+                eprintln!("Turn timed out");
+                client.cancel()?;
+            }
+            if let Ok(line) = input.try_recv() {
+                if client.connected && client.player.is_some() {
+                    client.cancel()?;
+                    client.begin(Instant::now(), None, line)?;
+                } else {
+                    eprintln!("Waiting for player, input discarded");
+                }
+            }
+            while let Some((id, result)) = client.worker.result() {
+                client.model(id, result)?;
+            }
+            client.flush()?;
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        Ok(())
+    })();
+    client.clear();
+    // Disable PTT in Lua and retire all pending commands even on error.
+    Channel::new(&new_session()).write(&client.root.join(IPC))?;
+    result
+}

@@ -153,6 +153,10 @@ impl Channel {
             queue: VecDeque::new(),
         }
     }
+    pub fn session_id(&self) -> &str {
+        &self.session
+    }
+
     pub fn receive(&mut self, event: Event) -> Option<Message> {
         match event {
             Event::Reset => {
