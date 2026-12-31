@@ -1,11 +1,12 @@
 //! Interactive client. Only the event loop owns the game channel and the microphone.
+mod actions;
 mod target;
 mod worker;
 mod world;
 
 use crate::{
     audio::Capture,
-    director::Slots,
+    director::{Intent, Slots},
     ipc::{Channel, Event, Message, Tail, publish},
     memory::Memory,
     providers::{Profile, Provider},
@@ -66,6 +67,8 @@ enum Waiting {
     Model,
     Validate(u64),
     Receipt(u64),
+    ActionCheck(u64, Intent),
+    ActionResult(u64, Intent, u64),
 }
 
 struct Client {
@@ -86,6 +89,8 @@ struct Client {
     dirty: bool,
     microphone: bool,
     live: bool,
+    allow_follow: bool,
+    language: &'static str,
 }
 fn session() -> Channel {
     Channel::new(&format!("h1-{}", new_session()))
@@ -246,6 +251,14 @@ impl Client {
             return self.cancel();
         }
         turn.mark(0);
+        match actions::parse(&turn.question, &turn.candidates, turn.aim.as_deref()) {
+            actions::Command::Dialogue => (),
+            actions::Command::Ambiguous => {
+                self.cancel()?;
+                return self.status("Назови одного собеседника или наведи прицел");
+            }
+            actions::Command::Request(intent, id) => return self.request_action(intent, id),
+        }
         match choose(
             &turn.candidates,
             &turn.question,
@@ -365,6 +378,16 @@ impl Client {
                     self.resolve()
                 }
             }
+            (Some(Waiting::ActionCheck(id, intent)), "GetCharactersWhoHear")
+                if Some(*id) == m.response_to =>
+            {
+                self.dispatch_action(*id, *intent, snapshot(&m.data))
+            }
+            (Some(Waiting::ActionResult(id, intent, epoch)), "HarnessActionResult")
+                if Some(*id) == m.response_to =>
+            {
+                self.action_result(m, *id, *intent, *epoch)
+            }
             (Some(Waiting::Validate(id)), "GetCharactersWhoHear") if Some(*id) == m.response_to => {
                 self.deliver(snapshot(&m.data))
             }
@@ -448,13 +471,18 @@ pub fn run(args: &[String]) -> Result<()> {
                 .into(),
         );
     };
+    let allow_follow = flags.iter().any(|f| f == "--allow-follow");
+    let flags: Vec<_> = flags
+        .iter()
+        .filter(|f| f.as_str() != "--allow-follow")
+        .collect();
     if flags
         .iter()
         .any(|f| !matches!(f.as_str(), "--live" | "--mic" | "--en") && !f.starts_with("--world="))
     {
         return Err("unknown run option".into());
     }
-    let enabled = |option: &str| flags.iter().any(|f| f == option);
+    let enabled = |option: &str| flags.iter().any(|f| f.as_str() == option);
     let microphone = enabled("--mic");
     if microphone && !cfg!(feature = "microphone") {
         return Err("rebuild with --features microphone".into());
@@ -506,6 +534,8 @@ pub fn run(args: &[String]) -> Result<()> {
     });
     let mut client = Client {
         root,
+        allow_follow,
+        language: lang,
         channel: session(),
         worker: Worker::spawn(provider, lang),
         memory,

@@ -1,3 +1,4 @@
+-- Project Harness, 2026-12-31: verify opt-in NPC movement against a fresh snapshot.
 -- Project Harness, 2026-12-31: restrict dispatch and refresh actors before use.
 -- Project Harness, 2026-12-31: session-scoped input, interruption and subtitles.
 -- ZDORPG Global Script
@@ -23,6 +24,7 @@ local clientConnected = false
 local currentSessionId = nil
 local harnessSession = nil
 local checkpoint = nil
+local snapshot, follower
 local speaking, speechEnds
 local inputHeld = false
 
@@ -199,7 +201,100 @@ local function showConnectedIndicator()
     end
 end
 
+-- A record ID alone cannot distinguish multiple instances of a guard.
+local function refreshActors()
+    activeNpcs = {}
+    local seen = {}
+    for _, actor in ipairs(world.activeActors) do
+        if types.NPC.objectIsInstance(actor) then
+            local id = actor.recordId
+            if seen[id] then activeNpcs[id] = nil else activeNpcs[id] = actor end
+            seen[id] = true
+        end
+    end
+end
+
+local function actionResult(id, npcId, err, moving, displacement)
+    respond('HarnessActionResult', id, {
+        npcId = npcId, sessionId = harnessSession, error = err,
+        followsPlayer = moving or false, displacementMeters = displacement or 0,
+    })
+end
+
+local function eligible(npc, cell)
+    local player = playerObject
+    if not player or not npc or npc == player or not cell or not npc:isValid()
+        or not player:isValid() or player.cell ~= cell or npc.cell ~= cell
+        or activeNpcs[npc.recordId] ~= npc or core.isWorldPaused() then return false end
+    for _, actor in ipairs({npc, player}) do
+        if not actor.enabled or types.Actor.isDead(actor)
+            or types.Actor.getStance(actor) ~= types.Actor.STANCE.Nothing then return false end
+    end
+    local a, b = npc.position, player.position
+    return (a.x-b.x)^2 + (a.y-b.y)^2 + (a.z-b.z)^2 < (15*70)^2
+end
+
+local function clearFollower(reason)
+    local f = follower
+    follower = nil
+    if not f then return end
+    if f.pending and reason then actionResult(f.pending, f.npcId, reason) end
+    if f.npc:isValid() then
+        f.npc:sendEvent('HarnessEndFollow', {sessionId = harnessSession, owner = f.owner})
+    end
+end
+
+local function handleAction(msg)
+    local data = type(msg.data) == 'table' and msg.data or {}
+    local id = type(data.npcId) == 'string' and data.npcId or ''
+    local function reject(reason) actionResult(msg.id, id, reason) end
+    if data.sessionId ~= harnessSession then return reject('wrong_session') end
+    local view = snapshot
+    local now = core.getRealTime()
+    if not view or view.id ~= data.snapshotId or now >= view.untilTime then
+        return reject('stale_snapshot')
+    end
+    snapshot = nil
+    local npc = view.actors[id]
+    if not eligible(npc, view.cell) then return reject('unavailable') end
+    if not npc:hasScript('scripts/zdorpgai/follow.lua') then return reject('disabled') end
+    local stop = msg.type == 'HarnessStop'
+    if stop then
+        if not follower or follower.npc ~= npc then return reject('not_owned') end
+        if follower.pending then return reject('busy') end
+    else
+        if follower then return reject('busy') end
+        follower = {npc = npc, npcId = id, owner = msg.id, cell = view.cell}
+    end
+    follower.pending, follower.stop, follower.deadline = msg.id, stop, now + 4
+    npc:sendEvent('HarnessMove', {
+        sessionId = harnessSession, id = msg.id, owner = follower.owner,
+        stop = stop, player = playerObject, validUntil = view.untilTime, deadline = follower.deadline,
+    })
+end
+
+local function onMovement(data)
+    local f = follower
+    if not f or data.sessionId ~= harnessSession or data.npc ~= f.npc
+        or data.owner ~= f.owner then return end
+    if data.ended and not f.pending then follower = nil return end
+    if not f.pending or data.id ~= f.pending then return end
+    refreshActors()
+    if core.getRealTime() >= f.deadline then return clearFollower('timeout') end
+    if not eligible(f.npc, f.cell) then return clearFollower('unavailable') end
+    local meters = data.displacementMeters
+    if data.error or type(meters) ~= 'number' or not (meters >= 0 and meters < 30)
+        or (f.stop and (data.followsPlayer ~= false or meters > 0.02))
+        or (not f.stop and (data.followsPlayer ~= true or meters <= 0.1)) then
+        return clearFollower(data.error or 'unconfirmed')
+    end
+    actionResult(f.pending, f.npcId, nil, data.followsPlayer, meters)
+    f.pending, f.deadline = nil, core.getRealTime() + 30
+    if f.stop then follower = nil end
+end
+
 local function handleGetCharactersWhoHear(msg)
+    snapshot = nil
     local data = msg.data or {}
     local characterId = data.characterId
     if not characterId then
@@ -229,6 +324,9 @@ local function handleGetCharactersWhoHear(msg)
     local maxDistMeters = data.maxDistanceMeters or (2000 / 70)
     local maxDistUnits = maxDistMeters * 70
     local hearingRangeSq = maxDistUnits * maxDistUnits
+    if harnessSession and speaker == playerObject then
+        snapshot = {id = msg.id, cell = speaker.cell, untilTime = core.getRealTime() + 2, actors = {}}
+    end
     local characters = {}
     for id, npc in pairs(activeNpcs) do
         if id ~= characterId and npc.cell == speaker.cell then
@@ -246,6 +344,7 @@ local function handleGetCharactersWhoHear(msg)
                             local ok, record = pcall(types.NPC.record, npc)
                             if ok and record then entry.name = record.name end
                         end
+                        if snapshot then snapshot.actors[id] = npc end
                         characters[#characters + 1] = entry
                     end
                 end
@@ -269,6 +368,8 @@ local function processIncomingMessage(msg)
         handleGetNpcInfo(msg)
     elseif msg.type == 'SayMp3File' or (harnessSession and msg.type == 'HarnessSubtitle') then
         handleSpeech(msg)
+    elseif harnessSession and (msg.type == 'HarnessFollow' or msg.type == 'HarnessStop') then
+        handleAction(msg)
     elseif harnessSession and msg.type == 'HarnessStatus' then
         local text = msg.data and msg.data.text
         if playerObject and type(text) == 'string' and #text <= 256 then
@@ -313,19 +414,6 @@ end
 -- Engine handlers
 -------------------------------------------------------------------------------
 
--- A record ID alone cannot distinguish multiple instances of a guard.
-local function refreshActors()
-    activeNpcs = {}
-    local seen = {}
-    for _, actor in ipairs(world.activeActors) do
-        if types.NPC.objectIsInstance(actor) then
-            local id = actor.recordId
-            if seen[id] then activeNpcs[id] = nil else activeNpcs[id] = actor end
-            seen[id] = true
-        end
-    end
-end
-
 local function onUpdate(dt)
     frameCounter = frameCounter + 1
     if frameCounter % POLL_INTERVAL_FRAMES ~= 0 then return end
@@ -334,6 +422,8 @@ local function onUpdate(dt)
         ipc.readIncoming(vfs, lastSeenClientMsgId, currentSessionId)
 
     if sessionChanged then
+        snapshot = nil
+        clearFollower()
         if harnessSession then interrupt() end
         harnessSession = isHarness(sessionId) and sessionId or nil
         inputHeld = false
@@ -347,6 +437,15 @@ local function onUpdate(dt)
         if playerObject then
             publish('PlayerAdded', { playerId = playerObject.recordId })
             refreshSession()
+        end
+    end
+
+    if follower then
+        refreshActors()
+        if not eligible(follower.npc, follower.cell) then
+            clearFollower('unavailable')
+        elseif core.getRealTime() >= follower.deadline then
+            clearFollower('timeout')
         end
     end
 
@@ -435,6 +534,7 @@ local function onSave()
 end
 
 local function onLoad(data)
+    snapshot, follower = nil, nil
     checkpoint = data and data.checkpoint or nil
     harnessSession, inputHeld = nil, false
     speaking, speechEnds = nil, nil
@@ -479,5 +579,6 @@ return {
     eventHandlers = {
         ZdorpgTargetChanged = onTargetChanged,
         HarnessInput = onInput,
+        HarnessMovement = onMovement,
     },
 }

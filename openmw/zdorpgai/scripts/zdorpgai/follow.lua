@@ -1,0 +1,164 @@
+-- Project Harness. Optional NPC script, loaded by harness-follow.omwscripts only.
+local core = require('openmw.core')
+local interfaces = require('openmw.interfaces')
+local self = require('openmw.self')
+local types = require('openmw.types')
+
+local job
+local lastSession, lastId
+local function distance(a, b)
+    return math.sqrt((a.x-b.x)^2 + (a.y-b.y)^2 + (a.z-b.z)^2) / 70
+end
+
+-- OpenMW 0.51 exposes no package ID. A new Follow is allowed only
+-- after a scan finds no other Follow. Stop on any loss of ownership.
+local function onlyFollow(state)
+    local count, candidate = 0, nil
+    interfaces.AI.forEachPackage(function(p)
+        if p.type == 'Follow' then
+            count = count + 1
+            if p.target and p.target.id == state.playerId then candidate = p end
+        end
+    end)
+    if count ~= 1 or (state.identity and candidate ~= state.identity) then return nil end
+    return candidate
+end
+
+local function removeOwned(state)
+    if not onlyFollow(state) then return false end
+    local removed = false
+    interfaces.AI.filterPackages(function(p)
+        if p.type == 'Follow' and p.target and p.target.id == state.playerId
+            and (not state.identity or p == state.identity) then
+            removed = true
+            return false
+        end
+        return true
+    end)
+    return removed
+end
+
+local function report(state, err, meters, ended)
+    core.sendGlobalEvent('HarnessMovement', {
+        npc = self.object, sessionId = state.sessionId, owner = state.owner, id = state.id,
+        error = err, followsPlayer = not err and not state.stop,
+        displacementMeters = meters or 0, ended = ended,
+    })
+end
+
+local function retire(reason)
+    local old = job
+    job = nil
+    if old then
+        if not old.stop then removeOwned(old) end
+        report(old, reason, 0, true)
+    end
+end
+
+local function safe(player, owner)
+    local ai = interfaces.AI
+    if not ai or not self:isActive() or core.isWorldPaused() or ai.isFleeing()
+        or not player:isValid() or not types.Player.objectIsInstance(player)
+        or not self.cell or player.cell ~= self.cell or distance(self.position, player.position) >= 15
+        or not types.Actor.canMove(self.object) then return false end
+    for _, actor in ipairs({self.object, player}) do
+        if not actor.enabled or types.Actor.isDead(actor)
+            or types.Actor.getStance(actor) ~= types.Actor.STANCE.Nothing then return false end
+    end
+    local available = true
+    ai.forEachPackage(function(p)
+        if p.type ~= 'Wander' and not (owner and p.type == 'Follow') then available = false end
+    end)
+    return available
+end
+
+local function following(state)
+    local ai = interfaces.AI
+    local p = onlyFollow(state)
+    if not p or ai.getActiveTarget('Follow') ~= state.player then return false end
+    if not state.checked then
+        -- Some bindings return a fresh wrapper for each enumeration.
+        if p == onlyFollow(state) then state.identity = p end
+        state.checked = true
+    end
+    return true
+end
+
+local function move(data)
+    local now = core.getRealTime()
+    if type(data.sessionId) ~= 'string' or data.sessionId:sub(1,3) ~= 'h1-'
+        or (lastSession == data.sessionId and data.id <= lastId) then return end
+    lastSession, lastId = data.sessionId, data.id
+    if now >= data.validUntil or now >= data.deadline then
+        return report(data, 'expired')
+    end
+    if data.stop then
+        if not job or job.stop or not job.confirmed or data.sessionId ~= job.sessionId
+            or data.owner ~= job.owner or not following(job) then return report(data, 'not_owned') end
+        if not safe(data.player, job) then return report(data, 'unsafe') end
+        if not removeOwned(job) then return report(data, 'not_owned') end
+        job = nil
+    elseif job or data.owner ~= data.id then
+        return report(data, 'busy')
+    end
+    if not safe(data.player) then return report(data, 'unsafe') end
+    job = {
+        sessionId = data.sessionId, owner = data.owner, id = data.id, stop = data.stop,
+        deadline = data.deadline, player = data.player,
+        cell = self.cell, origin = self.position, since = now,
+    }
+    if not job.stop then
+        job.playerId = data.player.id
+        local ok = pcall(interfaces.AI.startPackage, {
+            type = 'Follow', target = job.player, cancelOther = false, isRepeat = false,
+            duration = 1,  -- Saved duration is integer game hours. Also expire after 30 real seconds.
+        })
+        if not ok then
+            job = nil
+            report(data, 'start_failed')
+        end
+    end
+end
+
+local function update()
+    if not job then return end
+    local now = core.getRealTime()
+    if now >= job.deadline then return retire('timeout') end
+    if self.cell ~= job.cell or not safe(job.player, not job.stop and job) then return retire('unsafe') end
+    local moved = distance(job.origin, self.position)
+    if job.stop then
+        if moved > 0.02 then
+            job.origin, job.since = self.position, now
+        elseif now - job.since >= 0.4 then
+            report(job, nil, moved)
+            job = nil
+        end
+    elseif not following(job) then
+        retire('package_changed')
+    elseif not job.confirmed then
+        -- Project the NPC's own motion toward the player. A player walking
+        -- up to a stationary NPC must never count as a successful Follow.
+        local target = job.player.position
+        local progress = distance(job.origin, target) - distance(self.position, target)
+        if progress > 0.1 then
+            job.confirmed, job.deadline = true, now + 30
+            report(job, nil, moved)
+        end
+    end
+end
+
+return {
+    eventHandlers = {
+        HarnessMove = move,
+        HarnessEndFollow = function(data)
+            if job and data.sessionId == job.sessionId and data.owner == job.owner then retire('cancelled') end
+        end,
+    },
+    engineHandlers = {
+        onUpdate = update,
+        onInactive = function() retire('inactive') end,
+        -- Never transfer ownership across loads. A saved package has its
+        -- own finite game-time duration, independent of this script.
+        onLoad = function() job, lastSession, lastId = nil, nil, nil end,
+    },
+}
