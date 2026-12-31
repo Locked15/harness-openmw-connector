@@ -148,8 +148,8 @@ fn follow() {
     let npc = &actors()[0];
     let now = Duration::from_secs(2);
     for (intent, kind, on, distance) in [
-        (Intent::Follow, "NpcStartFollowCharacter", true, 1.2),
-        (Intent::Stop, "NpcStopFollowCharacter", false, 0.),
+        (Intent::Follow, "HarnessFollow", true, 1.2),
+        (Intent::Stop, "HarnessStop", false, 0.),
     ] {
         assert_eq!(decide(intent, false, npc), Decision::Deny);
         assert_eq!(decide(intent, true, npc), Decision::Probe(kind));

@@ -10,6 +10,7 @@ temp=$(mktemp -d)
 trap 'rm -f "$temp/commands.txt"; rmdir "$temp"' EXIT
 cargo run --locked --quiet -- replay > "$temp/commands.txt"
 lua tests/lua_smoke.lua "$temp/commands.txt"
+lua tests/lua_follow.lua
 python3 -B scripts/test_probe.py
 python3 -B scripts/test_voice.py
 python3 -B scripts/test_key.py
