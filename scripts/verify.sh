@@ -16,3 +16,5 @@ python3 -B scripts/test_key.py
 python3 -B scripts/test_setup_profile.py
 python3 -B scripts/test_check_docs.py
 python3 -B scripts/check_docs.py
+python3 -B scripts/test_bench.py
+python3 -B scripts/test_play.py
