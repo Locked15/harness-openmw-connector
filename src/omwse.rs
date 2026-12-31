@@ -1,5 +1,6 @@
 //! OMWSE v1 child process. The host can request a line, never an engine action.
 use crate::{
+    compatibility::{OMWSE_SERVICE, OMWSE_VERSION},
     dialogue::{npc_name, voice_text},
     providers::{Profile, Provider},
     replay::Result,
@@ -40,9 +41,9 @@ fn serve(
             return Err("invalid OMWSE frame".into());
         }
         let r: Request = serde_json::from_slice(&bytes).map_err(|_| "invalid OMWSE request")?;
-        if r.version != 1
+        if r.version != OMWSE_VERSION
             || r.id <= previous
-            || r.service != "harness.chat"
+            || r.service != OMWSE_SERVICE
             || !plain(&r.record, 128)
             || !plain(&r.instance, 128)
             || !plain(&r.name, 256)
@@ -70,7 +71,7 @@ fn serve(
         }
         serde_json::to_writer(
             &mut output,
-            &serde_json::json!({"version":1,"id":r.id,"text":reply}),
+            &serde_json::json!({"version":OMWSE_VERSION,"id":r.id,"text":reply}),
         )?;
         output.write_all(b"\n")?;
         output.flush()?;
