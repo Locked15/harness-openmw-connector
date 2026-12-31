@@ -62,7 +62,7 @@ root="$HOME/Applications/HarnessLab"
 cx=/Applications/CrossOver.app/Contents/SharedSupport/CrossOver
 b="$root/Bottle"
 drive="$b/drive_c"
-for path in "$root" "$b" "$drive" "$root/Temp" "$drive/OpenMW51" "$drive/GameData"; do
+for path in "$root" "$b" "$drive" "$root/Temp" "$drive/OpenMW52" "$drive/GameData"; do
     test -d "$path" && test ! -L "$path" || exit 1
 done
 test -s "$root/bottle.uuid" && test ! -L "$root/manifest.txt" || exit 1
@@ -73,7 +73,7 @@ test -n "$uuid" && test "$("$cx/bin/cxbottle" --bottle "$b" --get-uuid)" = "$uui
     exit 1
 }
 cd "$drive"
-for file in GameData/Morrowind.esm GameData/Morrowind.bsa OpenMW51/openmw.exe; do
+for file in GameData/Morrowind.esm GameData/Morrowind.bsa OpenMW52/openmw.exe; do
     test -f "$file" || { echo "Missing $file" >&2; exit 1; }
 done
 stamp=$(date +%Y%m%d-%H%M%S)
@@ -81,7 +81,7 @@ id="Bench-travel-$stamp"
 game="Travel-$stamp"
 log="$root/Temp/$id.log"
 client_log="$root/Temp/$id-client.log"
-for path in "$id" "$game" "$log" "$client_log" OpenMW51/Harness OpenMW51/openmw-test.exe; do
+for path in "$id" "$game" "$log" "$client_log" OpenMW52/Harness OpenMW52/openmw-test.exe; do
     test ! -e "$path" && test ! -L "$path" || { echo "Path already exists: $path" >&2; exit 1; }
 done
 mkdir "$id"
@@ -89,7 +89,7 @@ printf 'Travel profile Bottle/drive_c/%s\n' "$id" >> "$root/manifest.txt"
 mkdir "$game"
 printf 'Travel runtime Bottle/drive_c/%s, SHA256 %s, logs Temp/%s.log Temp/%s-client.log\n' \
     "$game" "$digest" "$id" "$id" >> "$root/manifest.txt"
-cp -R OpenMW51/. "$game/"
+cp -R OpenMW52/. "$game/"
 cp "$artifact/openmw-test.exe" "$game/"
 printf '%s  %s/openmw-test.exe\n' "$digest" "$game" | shasum -a 256 -c -
 mkdir "$game/Harness" "$id/scripts"
@@ -149,7 +149,7 @@ until grep -Fq 'Dialogue ready.' "$client_log"; do
     sleep 0.1
 done
 
-export CX_GRAPHICS_BACKEND=d3dmetal GALLIUM_DRIVER=d3d12 WGL_DISABLE_ERROR_DIALOGS=1 MESA_SHADER_CACHE_DIR='C:\ShaderCache'
+export CX_GRAPHICS_BACKEND=d3dmetal GALLIUM_DRIVER=d3d12 WGL_DISABLE_ERROR_DIALOGS=1 MESA_SHADER_CACHE_DIR='C:\ShaderCache52'
 unset OPENMW_DECOMPRESS_TEXTURES
 rc=0
 "$cx/bin/wine" --bottle "$b" --no-gui --dll 'opengl32=n' --workdir "C:\\$game" \

@@ -7,7 +7,7 @@ repo=$(cd "$(dirname "$0")/.." && pwd -P)
 root="$HOME/Applications/HarnessLab"
 cx=/Applications/CrossOver.app/Contents/SharedSupport/CrossOver
 b="$root/Bottle"
-for path in "$root" "$b" "$root/Temp" "$b/drive_c" "$b/drive_c/GameData" "$b/drive_c/OpenMW51"; do
+for path in "$root" "$b" "$root/Temp" "$b/drive_c" "$b/drive_c/GameData" "$b/drive_c/OpenMW52"; do
     test -d "$path" && test ! -L "$path" || exit 1
 done
 test -s "$root/bottle.uuid" && test ! -L "$root/manifest.txt" || exit 1
@@ -20,15 +20,15 @@ test -n "$uuid" && test "$("$cx/bin/cxbottle" --bottle "$b" --get-uuid)" = "$uui
 cd "$repo"
 cargo build --offline --locked --bin harness
 cd "$b/drive_c"
-for file in OpenMW51/openmw.exe GameData/Morrowind.esm GameData/Morrowind.bsa GameData/Tribunal.esm GameData/Tribunal.bsa GameData/Bloodmoon.esm GameData/Bloodmoon.bsa; do
+for file in OpenMW52/openmw.exe GameData/Morrowind.esm GameData/Morrowind.bsa GameData/Tribunal.esm GameData/Tribunal.bsa GameData/Bloodmoon.esm GameData/Bloodmoon.bsa; do
     test -f "$file" || { echo "Missing $file" >&2; exit 1; }
 done
 id="Bench-follow-$(date +%Y%m%d-%H%M%S)"
 bench="$PWD/$id"
 mkdir "$bench"
 printf 'Follow Bottle/drive_c/%s, log Temp/%s.log\n' "$id" "$id" >> "$root/manifest.txt"
-"$repo/target/debug/harness" prepare "$bench/Zdo"
-cp -R "$repo/openmw/zdorpgai/." "$bench/Zdo/"
+"$repo/target/debug/harness" prepare "$bench/Zdo52"
+cp -R "$repo/openmw/zdorpgai/." "$bench/Zdo52/"
 mkdir -p "$bench/scripts/harness"
 cp "$repo/tests/observe_follow.lua" "$repo/tests/stage_follow.lua" "$bench/scripts/harness/"
 # A PLAYER timer runs even when a menu pauses the world.
@@ -50,7 +50,7 @@ sed -e 's/^window mode = .*/window mode = 2/' -e 's/^vsync = .*/vsync mode = 0/'
     printf 'user-data="C:\\%s"\n' "$id"
     echo 'data="../GameData"'
     echo 'data-local="."'
-    echo 'data="./Zdo"'
+    echo 'data="./Zdo52"'
     for name in Morrowind Tribunal Bloodmoon; do
         echo "content=$name.esm"
         echo "fallback-archive=$name.bsa"
@@ -60,13 +60,13 @@ sed -e 's/^window mode = .*/window mode = 2/' -e 's/^vsync = .*/vsync mode = 0/'
     echo 'content=bench.omwscripts'
 } > "$bench/openmw.cfg"
 
-export CX_GRAPHICS_BACKEND=d3dmetal GALLIUM_DRIVER=d3d12 WGL_DISABLE_ERROR_DIALOGS=1 MESA_SHADER_CACHE_DIR='C:\ShaderCache'
+export CX_GRAPHICS_BACKEND=d3dmetal GALLIUM_DRIVER=d3d12 WGL_DISABLE_ERROR_DIALOGS=1 MESA_SHADER_CACHE_DIR='C:\ShaderCache52'
 unset OPENMW_DECOMPRESS_TEXTURES
-cd OpenMW51
+cd OpenMW52
 echo "$id"
 python3 -B - "$bench" "$repo/scripts" "$root/Temp/$id.log" \
-    "$cx/bin/wine" --bottle "$b" --no-gui --dll 'opengl32=n' --workdir 'C:\OpenMW51' \
-    'C:\OpenMW51\openmw.exe' --replace config --config "C:\\$id" --no-grab --skip-menu --start 'Seyda Neen' <<'PY'
+    "$cx/bin/wine" --bottle "$b" --no-gui --dll 'opengl32=n' --workdir 'C:\OpenMW52' \
+    'C:\OpenMW52\openmw.exe' --replace config --config "C:\\$id" --no-grab --skip-menu --start 'Seyda Neen' <<'PY'
 from pathlib import Path
 import re
 import subprocess

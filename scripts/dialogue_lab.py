@@ -100,7 +100,7 @@ def game_config(profile_name, data):
 def prepare(drive, artifact, digest):
     game = drive / f"Dialogue-{digest[:12]}"
     profile = drive / f"Profile-{game.name}"
-    source = drive / "OpenMW51"
+    source = drive / "OpenMW52"
     config = game_config(profile.name, drive / "GameData")
     for folder in (game, profile):
         if folder.is_symlink() or folder.exists():

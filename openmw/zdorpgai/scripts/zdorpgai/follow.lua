@@ -10,7 +10,7 @@ local function distance(a, b)
     return math.sqrt((a.x-b.x)^2 + (a.y-b.y)^2 + (a.z-b.z)^2) / 70
 end
 
--- OpenMW 0.51 exposes no package ID. A new Follow is allowed only
+-- OpenMW 0.52 exposes no package ID. A new Follow is allowed only
 -- after a scan finds no other Follow. Stop on any loss of ownership.
 local function onlyFollow(state)
     local count, candidate = 0, nil

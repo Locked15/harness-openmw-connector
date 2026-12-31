@@ -354,7 +354,7 @@ new file mode 100644
 +        using Vec = osg::Vec3f;
 +        using Clock = std::chrono::steady_clock;
 +        constexpr float Range = 1050.f;
-+        constexpr float Gravity = Constants::GravityConst * Constants::UnitsPerMeter;
++        constexpr float Gravity = Constants::GravityUnits;
 +
 +        auto world() { return MWBase::Environment::get().getWorld(); }
 +        auto mechanics() { return MWBase::Environment::get().getMechanicsManager(); }
@@ -452,7 +452,7 @@ new file mode 100644
 +            if (info.take && p.getType() == ESM::Weapon::sRecordId && (pos(target) - pos(player)).length() <= 200.f)
 +            {
 +                const auto type = p.get<ESM::Weapon>()->mBase->mData.mType;
-+                if ((type == ESM::Weapon::AxeOneHand || type == ESM::Weapon::AxeTwoHand)
++                if ((type == ESM::WeaponType::AxeOneHand || type == ESM::WeaponType::AxeTwoHand)
 +                    && cls.canBeEquipped(p, player).first != 0 && cls.getEnchantment(p).empty()
 +                    && player.getClass().getContainerStore(player).count(ref.getRefId()) == 0)
 +                {
@@ -689,7 +689,7 @@ new file mode 100644
 +            op.awaiting = true;
 +            if (success)
 +                perceive(op, player, actual, point, false, true, true);
-+            player.getClass().hit(player, 1.f, ESM::Weapon::AT_Chop, actual, point, success);
++            player.getClass().hit(player, 1.f, 1.f, ESM::Weapon::AT_Chop, actual, point, success);
 +            return true;
 +        }
 +
@@ -789,7 +789,7 @@ new file mode 100644
 +                    const float damage = std::clamp(op.weight * speed * speed * 0.01f, 0.1f, 5.f);
 +                    op.awaiting = true;
 +                    MWBase::Environment::get().getLuaManager()->onHit(player, other, Ptr(), item,
-+                        0, 1.f, damage, true, hit.mHitPos, true, MWMechanics::DamageSourceType::Ranged);
++                        0, 1.f, 1.f, damage, true, hit.mHitPos, true, MWMechanics::DamageSourceType::Ranged);
 +                }
 +                position = hit.mHitPos + hit.mHitNormal * 2.f;
 +                const bool actor = !other.isEmpty() && other.getClass().isActor();

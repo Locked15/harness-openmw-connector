@@ -30,7 +30,7 @@ class LabTests(unittest.TestCase):
         self.cx = self.home / "fake cx"
         (self.lab / "Temp").mkdir(parents=True)
         (self.lab / "bottle.uuid").write_text("test-only\n")
-        for file in ("OpenMW51/openmw.exe", "OpenMW51/resources/sample.txt",
+        for file in ("OpenMW52/openmw.exe", "OpenMW52/resources/sample.txt",
                      "GameData/Morrowind.bsa", "GameData/Morrowind.esm", "Profile/saves/keep"):
             path = self.drive / file
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -97,7 +97,7 @@ profile = Path.cwd().parent / args[args.index("--config") + 1][3:]
         profile, = self.drive.glob("Bench-travel-*")
         self.assertEqual(game.name[7:], profile.name[13:])
         self.assertEqual((self.drive / "Profile/saves/keep").read_text(), "original")
-        self.assertFalse((self.drive / "OpenMW51/Harness").exists())
+        self.assertFalse((self.drive / "OpenMW52/Harness").exists())
         self.assertEqual((game / "resources/sample.txt").read_text(), "original")
         self.assertEqual((game / "openmw-test.exe").read_text(), "candidate")
         self.assertEqual((game / "Harness/mode.txt").read_bytes(), b"rewrite\n")

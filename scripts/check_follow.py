@@ -30,7 +30,7 @@ def main():
     repo = Path(__file__).resolve().parents[1]
     log = directory / "openmw.log"
     wait_marker(log, "[FOLLOW_FIXTURE]", time.monotonic() + 40)
-    command = [repo / "target/debug/harness", "run", directory / "Zdo", log,
+    command = [repo / "target/debug/harness", "run", directory / "Zdo52", log,
                repo / "profiles/offline.toml", "--allow-follow"]
     with subprocess.Popen(command, text=True, stdin=subprocess.PIPE, encoding="utf-8") as client:
         try:

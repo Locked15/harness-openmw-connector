@@ -24,3 +24,4 @@ lua tests/travel/simulate.lua | python3 -B scripts/check_travel.py /dev/stdin
 python3 -B tests/travel/test_travel_lab.py
 python3 -B tests/world/test_world.py
 python3 -B scripts/test_dialogue_lab.py
+python3 -B scripts/test_check_openmw.py

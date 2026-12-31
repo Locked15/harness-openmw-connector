@@ -321,7 +321,7 @@ void DialogueWindow::dispatch(Option option)
     if (kind == "choice")
         onChoiceActivated(id);
     else
-        onSelectListItem(label, id);
+        onSelectListItem(label);
     mDispatch = false;
 }
 
@@ -455,7 +455,7 @@ void DialogueWindow::pollChat()
                 if (kind == "topic" && (label == "background" || label == "Seyda Neen" || label == "my trade"))
                 {
                     toggleStyle(nullptr);
-                    onSelectListItem(label, id);
+                    onSelectListItem(label);
                     return;
                 }
         }
@@ -467,7 +467,7 @@ void DialogueWindow::pollChat()
             for (const auto& [kind, label, id] : options())
                 if (kind == "topic" && (label == "background" || label == "Seyda Neen" || label == "my trade"))
                 {
-                    onSelectListItem(label, id);
+                    onSelectListItem(label);
                     return;
                 }
         }

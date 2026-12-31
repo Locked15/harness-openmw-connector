@@ -1,29 +1,36 @@
-name: OpenMW 0.51.0 · Windows x64
+name: OpenMW · Windows x64
 
 on:
   pull_request:
     branches: [develop]
-    paths:
-      - 'engine/**'
-      - '.github/workflows/openmw.yml'
+
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: openmw-windows-${{ github.event.pull_request.number || github.ref }}
+  group: openmw-compat-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
   engine:
+    name: ${{ matrix.check }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - check: Loose
+            revision: 6624b6b9355a58d3f6f79a629c9694d904dc1b3c
+          - check: Strict
+            revision: master
     runs-on: windows-2022
     timeout-minutes: 90
     defaults:
       run:
         shell: pwsh
     env:
-      OPENMW_REVISION: f4bec41444214a7903bebd178389ca22ca13f646
+      OPENMW_REF: ${{ matrix.revision }}
       # Keep the upstream checkout and patch byte-compatible on Windows.
       GIT_CONFIG_COUNT: '1'
       GIT_CONFIG_KEY_0: core.autocrlf
@@ -36,7 +43,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           repository: OpenMW/openmw
-          ref: ${{ env.OPENMW_REVISION }}
+          ref: ${{ env.OPENMW_REF }}
           path: upstream
           persist-credentials: false
 
@@ -44,21 +51,28 @@ jobs:
         working-directory: upstream
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          if ((git rev-parse HEAD) -ne $env:OPENMW_REVISION) { throw 'Unexpected OpenMW revision' }
-          git apply --index "$env:GITHUB_WORKSPACE/engine/openmw-0.51.patch"
+          $revision = git rev-parse HEAD
+          "OPENMW_REVISION=$revision" >> $env:GITHUB_ENV
+          $check = @()
+          if ($env:OPENMW_REF -ne 'master') { $check += '--pinned' }
+          python ../scripts/check_openmw.py @check .
+          "### ${{ matrix.check }} · OpenMW [$revision](https://github.com/OpenMW/openmw/commit/$revision)" >> $env:GITHUB_STEP_SUMMARY
+          git apply --index "$env:GITHUB_WORKSPACE/engine/openmw-0.52.patch"
           Copy-Item ../engine/harnessdialogue.inc apps/openmw/mwgui/
           git add -f apps/openmw/mwgui/harnessdialogue.inc
           New-Item -ItemType Directory ../artifact
           $tree = git write-tree
           git archive --format=zip --prefix=openmw/ --output=../artifact/openmw-source.zip $tree
-          Copy-Item LICENSE, AUTHORS.md, ../engine/openmw-0.51.patch, ../.github/workflows/openmw.yml ../artifact
+          Copy-Item LICENSE, AUTHORS.md, ../engine/openmw-0.52.patch, ../.github/workflows/openmw.yml ../artifact
 
       - name: Fetch and verify official MSVC 2022 dependencies
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           $versions = Get-Content upstream/CI/deps_versions.msvc.sh
-          if ($versions -notcontains 'VCPKG_TAG=2026-02-24') { throw 'Unexpected dependency version' }
-          $manifest = 'vcpkg-x64-windows-2022-2026-02-24-manifest.txt'
+          $tags = @($versions | Where-Object { $_ -match '^VCPKG_TAG=[0-9]{4}-[0-9]{2}-[0-9]{2}$' })
+          if ($tags.Count -ne 1) { throw 'Unrecognized upstream dependency version' }
+          $tag = $tags[0].Split('=')[1]
+          $manifest = "vcpkg-x64-windows-2022-$tag-manifest.txt"
           $url = "https://gitlab.com/OpenMW/openmw-deps/-/raw/main/windows/$manifest"
           curl.exe -fsSL --retry 3 --proto '=https' -o artifact/deps-manifest.txt $url
           $lines = Get-Content artifact/deps-manifest.txt
@@ -91,10 +105,18 @@ jobs:
             -DBUILD_MWINIIMPORTER=OFF -DBUILD_ESSIMPORTER=OFF -DBUILD_BSATOOL=OFF `
             -DBUILD_ESMTOOL=OFF -DBUILD_NIFTEST=OFF -DBUILD_NAVMESHTOOL=OFF -DBUILD_BULLETOBJECTTOOL=OFF
 
+      - name: Compile the patched sources first
+        run: |
+          cmake --build build --parallel 4 --target `
+            apps/openmw/CMakeFiles/openmw-lib.dir/mwgui/dialogue.cpp.obj `
+            apps/openmw/CMakeFiles/openmw-lib.dir/mwworld/worldimp.cpp.obj `
+            apps/openmw/CMakeFiles/openmw-lib.dir/mwclass/npc.cpp.obj `
+            apps/openmw/CMakeFiles/openmw-lib.dir/mwgui/travelwindow.cpp.obj
+
       - name: Build only the game
         run: cmake --build build --target openmw --parallel 4
 
-      - name: Build separate automated travel fixture
+      - name: Build separate automated dialogue fixture
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           Copy-Item build/openmw.exe artifact/
@@ -113,7 +135,8 @@ jobs:
             "Harness $env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/commit/$env:GITHUB_SHA"
             "openmw-test.exe defines HARNESS_TRAVEL_TEST in dialogue.cpp and travelwindow.cpp. Disposable fixture ONLY."
             "Modified UTC $([DateTime]::UtcNow.ToString('o'))"
-            "Windows x64, MSVC 2022, Release. Replace only openmw.exe in a separate OpenMW 0.51.0 installation."
+            "Windows x64, MSVC 2022, Release. Use resources and libraries matching the exact OpenMW build."
+            "Compatibility: ${{ matrix.check }}. Only Loose targets the supported OpenMW 0.52.0 lab."
           ) | Set-Content artifact/REVISION.txt -Encoding utf8
           Get-ChildItem artifact -File | Get-FileHash -Algorithm SHA256 |
             ForEach-Object { "$($_.Hash)  $(Split-Path $_.Path -Leaf)" } |
@@ -122,7 +145,7 @@ jobs:
 
       - uses: actions/upload-artifact@v6
         with:
-          name: openmw-0.51.0-harness-windows-x64-${{ github.sha }}
+          name: openmw-${{ matrix.check }}-harness-windows-x64-${{ github.sha }}
           path: artifact/
           if-no-files-found: error
           retention-days: 14

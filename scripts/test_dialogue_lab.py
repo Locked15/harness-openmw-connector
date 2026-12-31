@@ -19,7 +19,7 @@ class DialogueLab(unittest.TestCase):
         self.lab = root / "HarnessLab"
         self.artifact = root / "Artifact directory"
         self.drive = self.lab / "Bottle/drive_c"
-        self.base = self.drive / "OpenMW51"
+        self.base = self.drive / "OpenMW52"
         for folder in (self.lab / "Temp", self.drive / "GameData", self.base, self.artifact):
             folder.mkdir(parents=True)
         for data in ("Morrowind", "Tribunal", "Bloodmoon"):
