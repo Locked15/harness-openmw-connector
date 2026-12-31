@@ -241,7 +241,7 @@ diff --git a/apps/openmw/mwgui/harnessworld.inc b/apps/openmw/mwgui/harnessworld
 new file mode 100644
 --- /dev/null
 +++ b/apps/openmw/mwgui/harnessworld.inc
-@@ -0,0 +1,721 @@
+@@ -0,0 +1,730 @@
 +// Project Harness, 2026-12-31. GPL-3.0-only.
 +// Included once at global scope in worldimp.cpp. All changes run on the game thread.
 +#include <algorithm>
@@ -718,7 +718,7 @@ new file mode 100644
 +        void sound(const Vec& point, const ESM::RefId& id)
 +        {
 +            if (!id.empty())
-+                MWBase::Environment::get().getSoundManager()->playSound3D(point, id, 1.f, 1.f);
++                MWBase::Environment::get().getSoundManager()->playSound3D({ point.x(), point.y(), point.z() }, id, 1.f, 1.f);
 +        }
 +
 +        bool take(Operation& op, const Ptr& p, const Ptr& player, const Ptr& target, bool allowed)
@@ -779,6 +779,15 @@ new file mode 100644
 +            return op.same;
 +        }
 +
++        template <class Reference>
++        void clearOwnerGlobal(Reference& ref)
++        {
++            if constexpr (requires { ref.resetGlobalVariable(); })
++                ref.resetGlobalVariable();
++            else
++                ref.setGlobalVariable(ESM::RefId());
++        }
++
 +        bool launch(Operation& op, const Ptr& item, const Ptr& player, const Ptr& target, bool allowed)
 +        {
 +            const bool toss = op.verb == "throw";
@@ -808,7 +817,7 @@ new file mode 100644
 +                mechanics()->itemTaken(player, item, Ptr(), 1);
 +                op.theft = true;
 +                item.getCellRef().setOwner(ESM::RefId());
-+                item.getCellRef().resetGlobalVariable();
++                clearOwnerGlobal(item.getCellRef());
 +                item.getCellRef().setFaction(ESM::RefId());
 +                item.getCellRef().setFactionRank(-2);
 +            }
