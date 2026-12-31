@@ -9,20 +9,21 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: openmw-compat-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
-
 jobs:
   engine:
     name: ${{ matrix.check }}
+    concurrency:
+      group: openmw-${{ matrix.check }}-${{ github.event.pull_request.number || github.ref }}
+      cancel-in-progress: true
     strategy:
       fail-fast: false
       matrix:
         include:
           - check: Loose
+            system_mygui: "ON"
             revision: 6624b6b9355a58d3f6f79a629c9694d904dc1b3c
           - check: Strict
+            system_mygui: "OFF"
             revision: master
     runs-on: windows-2022
     timeout-minutes: 90
@@ -100,6 +101,7 @@ jobs:
             "-DCMAKE_TOOLCHAIN_FILE=$deps/scripts/buildsystems/vcpkg.cmake" `
             "-DLuaJit_INCLUDE_DIR=$deps/installed/x64-windows/include/luajit" `
             "-DLuaJit_LIBRARY=$deps/installed/x64-windows/lib/lua51.lib" `
+            -DOPENMW_USE_SYSTEM_MYGUI=${{ matrix.system_mygui }} `
             -DOPENMW_USE_SYSTEM_SQLITE3=OFF -DOPENMW_USE_SYSTEM_YAML_CPP=OFF `
             -DBUILD_LAUNCHER=OFF -DBUILD_WIZARD=OFF -DBUILD_OPENCS=OFF -DBUILD_OPENCS_TESTS=OFF `
             -DBUILD_MWINIIMPORTER=OFF -DBUILD_ESSIMPORTER=OFF -DBUILD_BSATOOL=OFF `
