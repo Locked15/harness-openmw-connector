@@ -12,6 +12,8 @@ local self = require('openmw.self')
 local types = require('openmw.types')
 local ui = require('openmw.ui')
 local util = require('openmw.util')
+local async = require('openmw.async')
+local voice = require('openmw.storage').playerSection('SettingsHarnessVoice')
 
 local L = core.l10n('zdorpgai')
 
@@ -323,7 +325,9 @@ end
 local function onShowSpeech(data)
     if data.sessionId ~= session then return end
     local duration = data.durationSec or (data.persistent and 9999 or nil)
-    showSpeech(data.npcName or '???', data.text or '', data.animate, duration)
+    -- An already queued animation may arrive after the checkbox was cleared.
+    local animate = data.animate and (not session or voice:get('speechEnabled') ~= false)
+    showSpeech(data.npcName or '???', data.text or '', animate, duration)
 end
 
 local function onHideSpeech(data)
@@ -334,11 +338,33 @@ local function onShowListening(data)
     showListening(data.text)
 end
 
+local function syncSpeechSetting()
+    if not session then return end
+    local enabled = voice:get('speechEnabled')
+    if enabled == nil then enabled = true end
+    if type(enabled) ~= 'boolean' then return end
+    if not enabled and speechAnimText then
+        -- Finish the current subtitle without dismissing it or cancelling input.
+        local text = speechAnimPrefix .. speechAnimText
+        stopSpeechAnim()
+        setSpeechText(text)
+        speechHideTime = core.getRealTime() + 3
+    end
+    core.sendGlobalEvent('HarnessSpeechSetting', {
+        sessionId = session, playerId = self.object.recordId, player = self.object, enabled = enabled,
+    })
+end
+
+voice:subscribe(async:callback(function(_, key)
+    if not key or key == 'speechEnabled' then syncSpeechSetting() end
+end))
+
 local function refreshSession(data)
     session = data.sessionId
     lastPulse, heldCell, armed = nil, nil, false
     lastTargetId = nil
     clearHud()
+    syncSpeechSetting()
 end
 
 local function onStatus(data)

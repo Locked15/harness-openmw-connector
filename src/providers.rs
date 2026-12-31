@@ -65,6 +65,8 @@ pub struct Models {
     pub stt: String,
     pub tts: String,
     pub voice: String,
+    #[serde(default = "speech_default")]
+    pub speech_enabled: bool,
     pub embed: Option<String>,
 }
 
@@ -76,7 +78,15 @@ pub enum Role {
     Director,
 }
 
+fn speech_default() -> bool {
+    true
+}
+
 impl Models {
+    pub fn can_speak(&self) -> bool {
+        self.speech_enabled && self.voice != "disabled" && self.tts != "disabled"
+    }
+
     pub fn for_role(&self, role: Role) -> &str {
         match role {
             Role::Character => &self.chat,
@@ -226,7 +236,7 @@ fn validate_line(text: &str) -> Result<(), Error> {
 }
 
 fn speech_payload(models: &Models, text: &str) -> Result<Value, Error> {
-    if models.voice == "disabled" {
+    if !models.can_speak() {
         return Err(Error::SpeechDisabled);
     }
     validate_line(text)?;
@@ -1052,6 +1062,20 @@ mod tests {
                 Err(Error::InvalidResponse)
             );
         }
+    }
+
+    #[test]
+    fn speech_switch_preserves_voice_and_never_issues_a_muted_request() {
+        let configured = OFFLINE.replace("voice =", "speech_enabled = false\nvoice =");
+        let mut provider = Mock::new(Profile::parse(&configured).unwrap()).unwrap();
+        assert_eq!(provider.models.voice, "mock-voice");
+        assert_eq!(provider.synthesize("Hello"), Err(Error::SpeechDisabled));
+        assert!(provider.requests.is_empty());
+        provider.models.speech_enabled = true;
+        assert_eq!(provider.synthesize("Hello"), Ok(2.4));
+        assert_eq!(provider.requests.len(), 1);
+        assert!(Profile::parse(OFFLINE).unwrap().models.can_speak());
+        assert!(Profile::parse(&configured.replace("false", "\"false\"")).is_err());
     }
 
     #[test]

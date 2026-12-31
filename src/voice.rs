@@ -123,6 +123,8 @@ struct Client {
     microphone: bool,
     mic_once: bool,
     live: bool,
+    profile_speech: bool,
+    game_speech: bool,
     allow_follow: bool,
     language: &'static str,
 }
@@ -280,6 +282,9 @@ impl Client {
         )
     }
     fn submit(&mut self, job: Job) -> Result<()> {
+        if matches!(job, Job::Speak(_)) && !(self.game_speech && self.profile_speech) {
+            return self.validate_audio(None);
+        }
         let turn = self.turn.as_ref().expect("active turn");
         if !self.worker.submit(turn.id, job) {
             eprintln!("Provider queue full");
@@ -363,14 +368,29 @@ impl Client {
                 turn.answer = answer.clone();
                 self.submit(Job::Speak(answer))
             }
-            Ok(Output::Clip(clip)) => {
-                turn.mark(3);
-                turn.clip = clip;
-                let id = self.request_snapshot()?;
-                self.waiting = Some(Waiting::Validate(id));
-                Ok(())
+            Ok(Output::Clip(clip)) => self.validate_audio(clip),
+        }
+    }
+    fn validate_audio(&mut self, clip: Option<(Vec<u8>, f64)>) -> Result<()> {
+        let turn = self.turn.as_mut().unwrap();
+        turn.mark(3);
+        turn.clip = clip;
+        let id = self.request_snapshot()?;
+        self.waiting = Some(Waiting::Validate(id));
+        Ok(())
+    }
+    fn set_game_speech(&mut self, enabled: bool) -> Result<()> {
+        self.game_speech = enabled;
+        if !enabled && let Some(turn) = self.turn.as_mut() {
+            turn.clip = None;
+            // A completed answer awaiting synthesis can go straight to the
+            // presence check. Ignore the old worker's completion, even on unmute.
+            if matches!(self.waiting, Some(Waiting::Model)) && !turn.answer.is_empty() {
+                turn.id = self.worker.advance();
+                return self.validate_audio(None);
             }
         }
+        Ok(())
     }
     fn deliver(&mut self, actors: Vec<Candidate>) -> Result<()> {
         let turn = self.turn.as_mut().unwrap();
@@ -379,7 +399,9 @@ impl Client {
         }
         let mut data = json!({"npcId":turn.npc,"text":turn.answer,"durationSec":5.0});
         let mut kind = "HarnessSubtitle";
-        if let Some((bytes, seconds)) = turn.clip.take()
+        if self.game_speech
+            && self.profile_speech
+            && let Some((bytes, seconds)) = turn.clip.take()
             && seconds > 0.
             && seconds <= 30.
             && let Some(file) = self.slots.reserve(
@@ -497,6 +519,11 @@ impl Client {
                 }
                 self.aim = next;
             }
+            "HarnessSpeechSetting" if m.data["sessionId"] == self.channel.session_id() => {
+                if let Some(enabled) = m.data["enabled"].as_bool() {
+                    self.set_game_speech(enabled)?;
+                }
+            }
             "HarnessPress" => self.press(&m.data)?,
             "HarnessHeld" => {
                 if let Some(h) = &mut self.hold
@@ -563,7 +590,8 @@ pub fn run(args: &[String]) -> Result<()> {
         .open(root.join(".harness.lock"))?;
     lock.try_lock()?;
     let profile = Profile::parse(&fs::read_to_string(profile)?)?;
-    if sample_count.is_some() && live && profile.models.voice != "disabled" {
+    let profile_speech = profile.models.can_speak();
+    if sample_count.is_some() && live && profile_speech {
         return Err("live PCM probe requires disabled speech synthesis".into());
     }
     let provider = Provider::new(profile, live)?;
@@ -629,6 +657,8 @@ pub fn run(args: &[String]) -> Result<()> {
         microphone,
         mic_once,
         live,
+        profile_speech,
+        game_speech: true,
     };
     println!(
         "Harness live={live} microphone={microphone} language={lang}. Type a line, /quit or Ctrl+C."
