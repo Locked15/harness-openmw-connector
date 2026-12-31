@@ -6,6 +6,7 @@ mod draft;
 mod follow;
 mod route;
 mod social;
+pub(crate) mod spoken;
 mod world;
 
 use crate::{
@@ -123,7 +124,7 @@ fn valid_id(id: &str) -> bool {
         && id.bytes().all(|b| b.is_ascii_digit() || b == b'-')
 }
 
-fn decode(hex: &str, limit: usize) -> Option<String> {
+pub(crate) fn decode(hex: &str, limit: usize) -> Option<String> {
     if !hex.len().is_multiple_of(2)
         || hex.len() > 2 * limit
         || !hex.bytes().all(|b| b.is_ascii_hexdigit())
@@ -489,60 +490,86 @@ pub fn run(args: &[String]) -> Result<()> {
             _ => return Err("invalid dialogue option".into()),
         }
     }
-    let dir = Path::new(dir);
-    if !fs::symlink_metadata(dir)?.is_dir() {
-        return Err("expected prepared dialogue directory".into());
-    }
-    let lock = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(dir.join(".harness-dialogue.lock"))?;
-    lock.try_lock()?;
-    let initial = snapshot(&dir.join("request.txt"))?;
-    let profile = Profile::parse(&fs::read_to_string(profile)?)?;
-    let mut adapter = Adapter::new(Provider::new(profile, live)?, english, limit);
-    if let Some(old) = initial.lines().next().filter(|s| valid_id(s)) {
-        adapter.seen.insert(old.to_owned());
-    }
-    let mut strings = String::new();
-    for key in [
-        "ui.points",
-        "ui.send",
-        "ui.ai",
-        "ui.base",
-        "ui.offline",
-        "ui.question",
-        "ui.prompt",
-        "ui.negotiate",
-        "ui.appearance",
-        "ui.confirm",
-        "ui.expired",
-        "ui.cancel",
-        "world_test.insult",
-        "world_test.take",
-        "world_test.throw",
-        "world_test.strike",
-    ] {
-        let label = locale::text(ui.unwrap_or(english), key);
-        if label.is_empty() || label.chars().any(char::is_control) {
-            return Err("invalid UI label".into());
-        }
-        strings.push_str(label);
-        strings.push('\n');
-    }
-    publish(&dir.join("ui.txt"), strings.as_bytes())?;
+    let mut connection = Connection::open(Path::new(dir), profile, live, english, ui, limit)?;
     let stopping = Arc::new(AtomicBool::new(false));
     let stop = stopping.clone();
     ctrlc::set_handler(move || stop.store(true, Ordering::Relaxed))?;
     println!("Dialogue ready. Ctrl+C to stop.");
     while !stopping.load(Ordering::Relaxed) {
-        adapter.poll(dir)?;
+        connection.poll()?;
         thread::sleep(INTERVAL);
     }
     Ok(())
 }
 
+/// Share the same nonblocking menu adapter with an in-world client.
+pub(crate) struct Connection {
+    dir: std::path::PathBuf,
+    adapter: Adapter,
+    _lock: fs::File,
+}
+impl Connection {
+    pub(crate) fn open(
+        dir: &Path,
+        profile: &str,
+        live: bool,
+        english: bool,
+        ui: Option<bool>,
+        limit: Option<u64>,
+    ) -> Result<Self> {
+        if !fs::symlink_metadata(dir)?.is_dir() {
+            return Err("expected prepared dialogue directory".into());
+        }
+        let lock = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(dir.join(".harness-dialogue.lock"))?;
+        lock.try_lock()?;
+        let initial = snapshot(&dir.join("request.txt"))?;
+        let profile = Profile::parse(&fs::read_to_string(profile)?)?;
+        let mut adapter = Adapter::new(Provider::new(profile, live)?, english, limit);
+        if let Some(old) = initial.lines().next().filter(|s| valid_id(s)) {
+            adapter.seen.insert(old.to_owned());
+        }
+        let mut strings = String::new();
+        for key in [
+            "ui.points",
+            "ui.send",
+            "ui.ai",
+            "ui.base",
+            "ui.offline",
+            "ui.question",
+            "ui.prompt",
+            "ui.negotiate",
+            "ui.appearance",
+            "ui.confirm",
+            "ui.expired",
+            "ui.cancel",
+            "world_test.insult",
+            "world_test.take",
+            "world_test.throw",
+            "world_test.strike",
+        ] {
+            let label = locale::text(ui.unwrap_or(english), key);
+            if label.is_empty() || label.chars().any(char::is_control) {
+                return Err("invalid UI label".into());
+            }
+            strings.push_str(label);
+            strings.push('\n');
+        }
+        publish(&dir.join("ui.txt"), strings.as_bytes())?;
+
+        Ok(Self {
+            dir: dir.to_owned(),
+            adapter,
+            _lock: lock,
+        })
+    }
+    pub(crate) fn poll(&mut self) -> Result<()> {
+        self.adapter.poll(&self.dir)
+    }
+}
 #[cfg(test)]
 mod tests;
 

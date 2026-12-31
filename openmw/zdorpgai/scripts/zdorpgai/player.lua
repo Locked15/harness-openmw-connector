@@ -287,7 +287,34 @@ end
 -- Engine handlers
 -------------------------------------------------------------------------------
 
+local free = require('scripts.zdorpgai.free')
+free.init(function(text, npc, item, confirmed)
+    if not session then return end
+    -- Log transport is reversible, as for the original Zdo IPC.
+    local encoded = text:gsub('.',function(c) return string.format('%02x',c:byte()) end)
+    core.sendGlobalEvent('HarnessFreeLine', {
+        hex=encoded, player=self.object, sessionId=session, npcId=npc and npc.recordId,
+    })
+end)
+
+local function openBarter(data)
+    local target = data.target
+    if not session or data.sessionId~=session or interfaces.UI.getMode() or core.isWorldPaused()
+        or not self:isActive() or self.controls.sneak or types.Actor.isDead(self.object)
+        or types.Actor.getStance(self.object)~=types.Actor.STANCE.Nothing
+        or not target or not target:isValid() or not target.enabled or target.cell~=self.cell
+        or not types.NPC.objectIsInstance(target) or types.Actor.isDead(target)
+        or not types.NPC.record(target).servicesOffered.Barter then return end
+    local hit=camera.getFocusRay()
+    if not hit or hit.hitObject~=target then return end
+    if type(data.ticket)~='string' or not data.ticket:match('^%d+$') or #data.ticket>40
+        or not target.harnessBarterTicket then return end
+    target:harnessBarterTicket(data.ticket)
+    target:activateBy(self)
+end
+
 local function onFrame(dt)
+    free.onFrame()
     updateInput()
     -- Typewriter animation (UTF-8 aware)
     if speechAnimText then
@@ -360,6 +387,7 @@ voice:subscribe(async:callback(function(_, key)
 end))
 
 local function refreshSession(data)
+    free.close()
     session = data.sessionId
     lastPulse, heldCell, armed = nil, nil, false
     lastTargetId = nil
@@ -412,11 +440,15 @@ print('[ZDORPG] Player script loaded')
 
 return {
     engineHandlers = {
+        onKeyPress = function(key)
+            if session and not lastPulse then free.onKeyPress(key) end
+        end,
         onFrame = onFrame,
         onSave = onSave,
         onLoad = onLoad,
     },
     eventHandlers = {
+        HarnessBarter = openBarter,
         HarnessRefreshTarget = refreshSession,
         HarnessStatus = onStatus,
         HarnessInterrupt = function(data)

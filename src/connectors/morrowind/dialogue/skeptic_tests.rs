@@ -187,21 +187,21 @@ fn a_title_or_quoted_favor_grants_no_authority() {
 #[test]
 fn violence_requires_positive_identification_of_the_current_target() {
     for q in [
-        "Бью Фаргота топором",
-        "I swing the axe",
-        "I strike the wall with the axe",
-        "Мелдор, бью Фаргота топором",
-        "I hit Arrille with an axe",
+        "[Бью Фаргота топором]",
+        "[I swing the axe]",
+        "[I strike the wall with the axe]",
+        "[Мелдор, бью Фаргота топором]",
+        "[I hit Arrille with an axe]",
     ] {
         assert_eq!(control(q), "", "{q}");
     }
-    let attack = "I strike the smith with the axe.";
+    let attack = "[I strike the smith with the axe.]";
     assert_eq!(control_as(attack, Some("merchant")), "");
     for command in [
         control_as(attack, Some("Smith")),
-        control("I hit Meldor with the axe."),
-        control("Ударю тебя топором"),
-        control("Бью Мелдора топором"),
+        control("[I hit Meldor with the axe.]"),
+        control("[Ударю тебя топором]"),
+        control("[Бью Мелдора топором]"),
     ] {
         assert_eq!(command, "proposal.v1 123-1 strike 7-0");
     }
@@ -241,4 +241,26 @@ fn courteous_travel_questions_are_not_refusals() {
     ] {
         assert_eq!(route::select(&request("ask", q, &actions)), None, "{q}");
     }
+}
+
+#[test]
+fn negated_or_quoted_service_does_not_open_a_menu() {
+    let services = [("barter", "Barter"), ("travel", "Travel")];
+    for query in [
+        "I won't trade",
+        "I won’t travel",
+        "Arrille, 'show me your wares'.",
+        "Arrille, 'Travel'.",
+        "О чём речь в примере 'Купить товар'?",
+    ] {
+        assert_eq!(
+            route::select(&request("ask", query, &services)),
+            None,
+            "{query}"
+        );
+    }
+    assert_eq!(
+        route::select(&request("ask", "I'd like to trade.", &services)),
+        Some(0)
+    );
 }

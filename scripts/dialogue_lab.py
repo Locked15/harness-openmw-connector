@@ -23,6 +23,7 @@ def options(argv=None):
     parser.add_argument("--mode", choices=("full", "rewrite", "basic"), default="full")
     parser.add_argument("--live", type=Path, metavar="PROFILE", help="Explicitly enable live chat")
     parser.add_argument("--ui", choices=("ru", "en"), help="Default: match dialogue language")
+    parser.add_argument("--in-world", action="store_true", help="Enable H and the Lua bridge in a dedicated profile")
     parser.add_argument("--en", action="store_true", help="Use English dialogue")
     parser.add_argument("--start", metavar="CELL", help="Skip the menu and start a new game here")
     return parser.parse_args(argv)
@@ -97,11 +98,15 @@ def game_config(profile_name, data):
     return "\n".join(lines) + "\n"
 
 
-def prepare(drive, artifact, digest):
+def prepare(drive, artifact, digest, in_world=False):
     game = drive / f"Dialogue-{digest[:12]}"
     profile = drive / f"Profile-{game.name}"
+    if in_world:
+        profile = drive / f"World-{game.name}"
     source = drive / "OpenMW52"
     config = game_config(profile.name, drive / "GameData")
+    if in_world:
+        config += 'data="./Zdo"\ncontent=zdorpgai.omwscripts\ncontent=harness-follow.omwscripts\n'
     for folder in (game, profile):
         if folder.is_symlink() or folder.exists():
             check_tree(folder)
@@ -133,6 +138,12 @@ def prepare(drive, artifact, digest):
             (stage / "openmw.cfg").write_text(config, encoding="utf-8")
             shutil.copyfile(plain(ROOT / "profiles/settings.cfg"), stage / "settings.cfg")
             (stage / "ShaderCache").mkdir()
+            if in_world:
+                mod = stage / "Zdo"
+                source_mod = ROOT / "openmw/zdorpgai"
+                check_tree(source_mod)
+                subprocess.run([ROOT / "target/debug/harness", "prepare", mod], check=True)
+                shutil.copytree(source_mod, mod, dirs_exist_ok=True)
             append_manifest(f"Dialogue profile and saves Bottle/drive_c/{profile.name}")
             stage.rename(profile)
     if plain(profile / "openmw.cfg").read_text(encoding="utf-8") != config:
@@ -154,7 +165,8 @@ def stop_client(client):
 def launch(args, artifact, digest, dialogue_profile, env):
     bottle = LAB / "Bottle"
     drive = bottle / "drive_c"
-    game, profile = prepare(drive, artifact, digest)
+    subprocess.run(["cargo", "build", "--locked"], cwd=ROOT, check=True)
+    game, profile = prepare(drive, artifact, digest, args.in_world)
     ipc = game / "Harness"
     # Also detect a game left running after an interrupted launcher.
     for path in (game / "openmw.exe", profile / "openmw.log", ipc / ".harness-dialogue.lock"):
@@ -162,8 +174,11 @@ def launch(args, artifact, digest, dialogue_profile, env):
             ["/usr/sbin/lsof", "-t", path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
         ).returncode == 0:
             raise RuntimeError("Close the previous instance of this dialogue build first.")
-    subprocess.run(["cargo", "build", "--locked"], cwd=ROOT, check=True)
     client_cmd = [ROOT / "target/debug/harness", "dialogue", ipc, dialogue_profile]
+    if args.in_world:
+        (profile / "openmw.log").touch(exist_ok=True)
+        client_cmd = [ROOT / "target/debug/harness", "run", profile / "Zdo",
+                      profile / "openmw.log", dialogue_profile, "--allow-follow", f"--dialogue-dir={ipc}"]
     if args.live:
         client_cmd.append("--live")
     if args.ui:

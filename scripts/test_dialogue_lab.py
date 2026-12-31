@@ -48,6 +48,10 @@ class DialogueLab(unittest.TestCase):
                 return subprocess.CompletedProcess(cmd, 0, stdout="1800-test\n")
             if cmd[0] == "/usr/sbin/lsof":
                 return subprocess.CompletedProcess(cmd, 1)
+            if cmd[0] == lab.ROOT / "target/debug/harness" and cmd[1] == "prepare":
+                cmd[2].mkdir()
+                (cmd[2]/"zdorpgai_to_mod.txt").touch()
+                return subprocess.CompletedProcess(cmd, 0)
             self.assertEqual(cmd, ["cargo", "build", "--locked"])
             return subprocess.CompletedProcess(cmd, 0)
 
@@ -55,8 +59,11 @@ class DialogueLab(unittest.TestCase):
             self.assertEqual(kwargs["cwd"], self.game)
             self.assertTrue(kwargs["start_new_session"])
             if cmd[0] == lab.ROOT / "target/debug/harness":
-                self.assertEqual(cmd[1:3], ["dialogue", self.game / "Harness"])
-                (cmd[2] / "ui.txt").write_text("label\n" * 16)
+                if cmd[1] == "run":
+                    self.assertIn(f"--dialogue-dir={self.game / 'Harness'}",cmd)
+                else:
+                    self.assertEqual(cmd[1:3], ["dialogue", self.game / "Harness"])
+                (self.game / "Harness/ui.txt").write_text("label\n" * 16)
                 kwargs["stdout"].write(b"Dialogue ready.\n")
                 kwargs["stdout"].flush()
                 return self.client
@@ -110,6 +117,19 @@ class DialogueLab(unittest.TestCase):
         self.assertEqual((self.game / "Harness/mode.txt").read_text(), "basic\n")
         self.assertEqual((saves / "player.omwsave").read_bytes(), b"keep")
         self.assertEqual((self.profile / "settings.cfg").read_text(), "custom")
+
+    def test_in_world_uses_a_separate_profile_and_one_client(self):
+        self.launch("--in-world", "--ui", "ru")
+        profile = self.drive / f"World-{self.game.name}"
+        self.assertFalse(self.profile.exists())
+        self.assertTrue((profile / "Zdo/scripts/zdorpgai/free.lua").is_file())
+        self.assertIn("content=zdorpgai.omwscripts", (profile / "openmw.cfg").read_text())
+        client, wine = lab.subprocess.Popen.call_args_list
+        self.assertEqual(client.args[0][1:4],["run",profile/"Zdo",profile/"openmw.log"])
+        self.assertIn("--ui=ru",client.args[0])
+        self.assertNotIn("--mic",client.args[0])
+        self.assertNotIn("--live",client.args[0])
+        self.assertIn(f"C:\\{profile.name}",wine.args[0])
 
     def test_explicit_chat_language_and_cell(self):
         profile = self.lab / "custom.toml"

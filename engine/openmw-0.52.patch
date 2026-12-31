@@ -55,8 +55,14 @@ diff --git a/apps/openmw/mwclass/npc.cpp b/apps/openmw/mwclass/npc.cpp
 diff --git a/apps/openmw/mwgui/dialogue.cpp b/apps/openmw/mwgui/dialogue.cpp
 --- a/apps/openmw/mwgui/dialogue.cpp
 +++ b/apps/openmw/mwgui/dialogue.cpp
-@@ -1,3 +1,14 @@
+@@ -1,3 +1,20 @@
  #include "dialogue.hpp"
++#include <mutex>
++#include "tradewindow.hpp"
++#include "tradeitemmodel.hpp"
++#include "inventorywindow.hpp"
++#include <components/misc/strings/algorithm.hpp>
++#include <unordered_set>
 +
 +#include <MyGUI_InputManager.h>
 +#include <components/esm/util.hpp>
@@ -70,27 +76,27 @@ diff --git a/apps/openmw/mwgui/dialogue.cpp b/apps/openmw/mwgui/dialogue.cpp
 +#include <utility>
  
  #include <MyGUI_Button.h>
-@@ -343,4 +354,5 @@
+@@ -343,4 +359,5 @@
          getWidget(mScrollBar, "VScroll");
  
 +        initChat();
          mScrollBar->eventScrollChangePosition += MyGUI::newDelegate(this, &DialogueWindow::onScrollbarMoved);
          mHistory->eventMouseWheel += MyGUI::newDelegate(this, &DialogueWindow::onMouseWheel);
-@@ -429,4 +441,6 @@
+@@ -429,4 +446,6 @@
          const std::string& sRepair = gmst.find("sRepair")->mValue.getString();
  
 +        if (mChat && !mDispatch)
 +            return suggest(topic);
          if (topic != sPersuasion && topic != sCompanionShare && topic != sBarter && topic != sSpells && topic != sTravel
              && topic != sSpellMakingMenuTitle && topic != sEnchanting && topic != sServiceTrainingTitle
-@@ -434,5 +448,5 @@
+@@ -434,5 +453,5 @@
          {
              onTopicActivated(topic);
 -            if (mGoodbyeButton->getEnabled())
 +            if (!mChat && mGoodbyeButton->getEnabled())
                  MWBase::Environment::get().getWindowManager()->setKeyFocusWidget(mGoodbyeButton);
          }
-@@ -489,4 +503,14 @@
+@@ -489,5 +508,16 @@
          }
  
 +        resetProposal();
@@ -104,8 +110,18 @@ diff --git a/apps/openmw/mwgui/dialogue.cpp b/apps/openmw/mwgui/dialogue.cpp
 +            mHint->setOnlyText(mLabels[6]);
 +        }
          mPtr = actor;
++        claimSpokenBarter();
          mGoodbye = false;
-@@ -506,4 +530,7 @@
+         mTopicsList->setEnabled(true);
+@@ -495,4 +525,7 @@
+         if (!MWBase::Environment::get().getDialogueManager()->startDialogue(actor, mGreetingCallback.get()))
+         {
++            if (!mSpokenTicket.empty())
++                Log(Debug::Info) << "[HARNESS_BARTER] ticket=" << mSpokenTicket << " denied=no_greeting";
++            mSpokenTicket.clear();
+             // No greetings found. The dialogue window should not be shown.
+             // If this is a companion, we must show the companion window directly (used by BM_bear_be_unique).
+@@ -506,4 +539,7 @@
          MWBase::Environment::get().getWindowManager()->setKeyFocusWidget(mGoodbyeButton);
  
 +        if (mChat && !Settings::gui().mControllerMenus)
@@ -113,21 +129,22 @@ diff --git a/apps/openmw/mwgui/dialogue.cpp b/apps/openmw/mwgui/dialogue.cpp
 +
          setTitle(mPtr.getClass().getName(mPtr));
  
-@@ -521,4 +548,6 @@
+@@ -521,4 +557,6 @@
          updateDisposition();
          restock();
-+        if (mChat && mPtr.getClass().isNpc() && !mGoodbye)
++        if (mSpokenTicket.empty() && mChat && mPtr.getClass().isNpc() && !mGoodbye)
 +            request("look", mLabels[8]);
      }
  
-@@ -551,4 +580,6 @@
+@@ -551,4 +589,7 @@
              return;
          // Reset history
++        mSpokenTicket.clear();
 +        mPending.clear();
 +        mVariants.clear();
          mHistoryContents.clear();
      }
-@@ -620,4 +651,10 @@
+@@ -620,4 +661,10 @@
              mTopicsList->addItem(gmst.find("sCompanionShare")->mValue.getString());
  
 +        if (mChat && mPtr.getClass().isNpc())
@@ -138,7 +155,7 @@ diff --git a/apps/openmw/mwgui/dialogue.cpp b/apps/openmw/mwgui/dialogue.cpp
 +        }
          if (mTopicsList->getItemCount() > 0)
              mTopicsList->addSeparator();
-@@ -748,6 +785,11 @@
+@@ -748,6 +795,11 @@
              return;
  
 -        MWBase::Environment::get().getDialogueManager()->keywordSelected(topicId, mCallback.get());
@@ -151,7 +168,7 @@ diff --git a/apps/openmw/mwgui/dialogue.cpp b/apps/openmw/mwgui/dialogue.cpp
 +        afterTopic(label, previous);
      }
  
-@@ -759,6 +801,14 @@
+@@ -759,6 +811,14 @@
              return;
          }
 +        const size_t previous = mHistoryContents.size();
@@ -166,17 +183,132 @@ diff --git a/apps/openmw/mwgui/dialogue.cpp b/apps/openmw/mwgui/dialogue.cpp
 +        afterTopic(label, previous);
      }
  
-@@ -836,5 +886,9 @@
+@@ -836,4 +897,125 @@
              || mGoodbye != MWBase::Environment::get().getDialogueManager()->isGoodbye())
              updateHistory();
--    }
++        if (!mSpokenTicket.empty())
++            return openSpokenBarter();
 +        if (mChat && MWBase::Environment::get().getWindowManager()->getMode() == GM_Dialogue)
 +            pollChat();
 +    }
 +
 +#include "harnessdialogue.inc"
++
++    // Claim at dialogue creation, never poll for a new command while a menu is open.
++    void DialogueWindow::claimSpokenBarter()
++    {
++        mSpokenTicket.clear();
++        mSpokenProduct.clear();
++        const auto armed = takeBarterTicket(mPtr);
++        if (armed.empty())
++            return;
++        namespace fs = std::filesystem;
++        std::error_code ec;
++        const fs::path file("Harness/barter.claim");
++        if (!fs::is_regular_file(fs::symlink_status("Harness/barter.txt", ec)) || ec)
++            return;
++        fs::rename("Harness/barter.txt", file, ec);
++        if (ec)
++        {
++            Log(Debug::Info) << "[HARNESS_BARTER] denied=claim";
++            return;
++        }
++        const auto written = fs::last_write_time(file, ec);
++        const auto started = Clock::now();
++        const auto now = fs::file_time_type::clock::now();
++        std::string ticket, npc, product, extra;
++        bool valid = false;
++        const bool fresh = !ec && written <= now && written > now - std::chrono::seconds(4);
++        if (fresh && fs::is_regular_file(fs::symlink_status(file, ec)) && !ec && fs::file_size(file, ec) <= 8240 && !ec)
++        {
++            std::ifstream in(file, std::ios::binary);
++            if (std::getline(in, ticket) && std::getline(in, npc))
++            {
++                const bool hasProduct = static_cast<bool>(std::getline(in, product));
++                valid = (!hasProduct || !product.empty()) && !std::getline(in, extra) && in.eof() && !in.bad();
++            }
++        }
++        if (!fs::remove(file, ec) || !valid || ticket != armed || ticket.size() > 40
++            || ticket.find_first_not_of("0123456789") != std::string::npos)
++        {
++            Log(Debug::Info) << "[HARNESS_BARTER] denied=" << (fresh ? "invalid_request" : "expired");
++            return;
++        }
++        const auto deny = [&ticket](const char* reason) {
++            Log(Debug::Info) << "[HARNESS_BARTER] ticket=" << ticket << " denied=" << reason;
++        };
++        static std::unordered_set<std::string> consumed;
++        if (!consumed.insert(ticket).second)
++            return deny("duplicate");
++        if (mPtr.getType() != ESM::NPC::sRecordId
++            || !Misc::StringUtils::ciEqual(plainText(npc), mPtr.getCellRef().getRefId().serializeText()))
++            return deny("wrong_merchant");
++        if (!product.empty())
++        {
++            mSpokenProduct = plainText(product);
++            if (mSpokenProduct.empty())
++                return deny("product_encoding");
++            try
++            {
++                if (MyGUI::UString(mSpokenProduct).asUTF8() != mSpokenProduct)
++                    return deny("product_encoding");
++            }
++            catch (const std::exception&)
++            {
++                return deny("product_encoding");
++            }
++        }
++        Log(Debug::Info) << "[HARNESS_BARTER] ticket=" << ticket << " claimed=1";
++        mSpokenTicket = std::move(ticket);
++        mSpokenUntil = started + std::chrono::seconds(4) - std::chrono::duration_cast<Clock::duration>(now - written);
++    }
++
++    // Wait until startDialogue, greeting scripts, restock and visibility updates have completed.
++    void DialogueWindow::openSpokenBarter()
++    {
++        std::string ticket;
++        ticket.swap(mSpokenTicket);
++        const auto deny = [&ticket](const char* reason) {
++            Log(Debug::Info) << "[HARNESS_BARTER] ticket=" << ticket << " denied=" << reason;
++        };
++        const auto windows = MWBase::Environment::get().getWindowManager();
++        const auto manager = MWBase::Environment::get().getDialogueManager();
++        if (Clock::now() >= mSpokenUntil)
++            return deny("expired");
++        if (mGoodbye || manager->isGoodbye() || manager->isInChoice())
++            return deny("choice_or_goodbye");
++        if (windows->getMode() != GM_Dialogue || windows->containsMode(GM_Barter)
++            || MyGUI::InputManager::getInstance().isModalAny() || !isVisible() || !mTopicsList->getEnabled()
++            || mDispatch || !mPending.empty())
++            return deny("dialogue_busy");
++        if (!mPtr.isInCell() || !mPtr.getRefData().isEnabled()
++            || mPtr.getCellRef().getCount(false) <= 0 || mPtr.getClass().getCreatureStats(mPtr).isDead())
++            return deny("merchant_unavailable");
++        if (!(mPtr.getClass().getServices(mPtr) & ESM::NPC::AllItems))
++            return deny("no_service");
++
++        const auto& gmst = MWBase::Environment::get().getESMStore()->get<ESM::GameSetting>();
++        const std::string label = gmst.find("sBarter")->mValue.getString();
++        size_t matches = 0;
++        for (size_t i = 0; i < mTopicsList->getItemCount(); ++i)
++            if (mTopicsList->getItemNameAt(i) == label)
++                ++matches;
++        if (matches != 1 || label.empty())
++            return deny("service_list");
++
++        const MWWorld::Ptr actor = mPtr;
++        // The normal selection path runs both Service Refusal filters and their scripts.
++        dispatch({ "barter", label, 0 });
++        if (windows->getMode() != GM_Barter)
++            return deny("service_refused");
++        Log(Debug::Info) << "[HARNESS_BARTER] ticket=" << ticket << " opened=1";
++        if (mSpokenProduct.empty())
++            return;
++        if (Clock::now() >= mSpokenUntil)
++            return deny("expired");
++        windows->getTradeWindow()->prepareSpokenItem(actor, ticket, mSpokenProduct);
+     }
  
-     void DialogueWindow::updateTopicFormat()
 diff --git a/apps/openmw/mwgui/dialogue.hpp b/apps/openmw/mwgui/dialogue.hpp
 --- a/apps/openmw/mwgui/dialogue.hpp
 +++ b/apps/openmw/mwgui/dialogue.hpp
@@ -194,7 +326,7 @@ diff --git a/apps/openmw/mwgui/dialogue.hpp b/apps/openmw/mwgui/dialogue.hpp
 +        void pollFeedback();
  
          void onTradeComplete();
-@@ -226,4 +230,42 @@
+@@ -226,4 +230,46 @@
  
          void updateTopicFormat();
 +
@@ -220,6 +352,10 @@ diff --git a/apps/openmw/mwgui/dialogue.hpp b/apps/openmw/mwgui/dialogue.hpp
 +        void insertDraft(const std::string& text);
 +        bool mRewrite = false;
 +        bool mDispatch = false;
++        std::string mSpokenTicket, mSpokenProduct;
++        Clock::time_point mSpokenUntil{};
++        void claimSpokenBarter();
++        void openSpokenBarter();
 +        std::string mPending, mKind, mHover, mQuery;
 +        Clock::time_point mHoveredAt{}, mSentAt{}, mNextPoll{};
 +        std::vector<Option> mOptions;
@@ -972,6 +1108,15 @@ new file mode 100644
 +        return false;
 +    }
 +}
+diff --git a/apps/openmw/mwgui/tradewindow.hpp b/apps/openmw/mwgui/tradewindow.hpp
+--- a/apps/openmw/mwgui/tradewindow.hpp
++++ b/apps/openmw/mwgui/tradewindow.hpp
+@@ -39,4 +39,5 @@
+ 
+         void updateItemView();
++        void prepareSpokenItem(const MWWorld::Ptr& merchant, const std::string& ticket, const std::string& product);
+ 
+         void onInventoryUpdate(const MWWorld::Ptr& ptr) override;
 diff --git a/apps/openmw/mwgui/travelwindow.cpp b/apps/openmw/mwgui/travelwindow.cpp
 --- a/apps/openmw/mwgui/travelwindow.cpp
 +++ b/apps/openmw/mwgui/travelwindow.cpp
@@ -1061,3 +1206,49 @@ diff --git a/cmake/GitVersion.cmake b/cmake/GitVersion.cmake
 +    endif()
      set(OPENMW_VERSION_TAGHASH "${TAGHASH}")
      message(STATUS "OpenMW version ${OPENMW_VERSION}")
+diff --git a/components/lua_ui/textedit.cpp b/components/lua_ui/textedit.cpp
+--- a/components/lua_ui/textedit.cpp
++++ b/components/lua_ui/textedit.cpp
+@@ -2,4 +2,6 @@
+ 
+ #include "alignment.hpp"
++
++#include <MyGUI_InputManager.h>
+ 
+ namespace LuaUi
+@@ -65,4 +67,6 @@
+         mEditBox->detachFromWidget();
+         mEditBox->attachToWidget(this);
++        if (propertyValue("harnessFocus", false) && !propertyValue("readOnly", false))
++            MyGUI::InputManager::getInstance().setKeyFocusWidget(mEditBox);
+     }
+ 
+@@ -85,5 +89,5 @@
+         static std::vector<std::string_view> usedProps = std::invoke([this] {
+             std::vector<std::string_view> props = { "text", "textSize", "textColor", "wordWrap", "textAlignH",
+-                "textAlignV", "multiline", "readOnly", "autoSize" };
++                "textAlignV", "multiline", "readOnly", "autoSize", "harnessFocus" };
+             auto baseProps = WidgetExtension::allUsedProperties();
+             props.insert(props.end(), baseProps.begin(), baseProps.end());
+diff --git a/apps/openmw/mwlua/objectbindings.cpp b/apps/openmw/mwlua/objectbindings.cpp
+--- a/apps/openmw/mwlua/objectbindings.cpp
++++ b/apps/openmw/mwlua/objectbindings.cpp
+@@ -28,4 +28,9 @@
+ #include "luamanagerimp.hpp"
+ #include "types/types.hpp"
++
++namespace MWGui
++{
++    void armBarterTicket(const std::string&, const std::string&);
++}
+ 
+ namespace sol
+@@ -351,4 +356,8 @@
+             };
+ 
++            objectT["harnessBarterTicket"] = [](const ObjectT& object, const std::string& ticket) {
++                MWGui::armBarterTicket(object.id().toString(), ticket);
++            };
++
+             objectT["activateBy"] = [](const ObjectT& object, const ObjectT& actor) {
+                 const MWWorld::Ptr& objPtr = object.ptr();

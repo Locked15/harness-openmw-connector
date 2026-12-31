@@ -109,7 +109,7 @@ fn bilingual_proposals_warn_about_ownership_and_harm() {
         (false, ASK, "strike 7--1", true, true),
         (
             false,
-            "Хватаю стакан и бросаю его в кузнеца.",
+            "[Хватаю стакан и бросаю его в кузнеца.]",
             "throw 8-0",
             false,
             true,
@@ -121,10 +121,10 @@ fn bilingual_proposals_warn_about_ownership_and_harm() {
             true,
             false,
         ),
-        (false, "Двигаю кружку", "move 8-0", false, false),
+        (false, "[Двигаю кружку]", "move 8-0", false, false),
         (
             true,
-            "I grab the iron war axe and strike the smith.",
+            "[I grab the iron war axe and strike the smith.]",
             "strike 7--1",
             true,
             true,
@@ -136,8 +136,8 @@ fn bilingual_proposals_warn_about_ownership_and_harm() {
             false,
             true,
         ),
-        (true, "I steal the axe", "take 7--1", true, false),
-        (true, "I take a cup", "take 8-0", false, false),
+        (true, "[I steal the axe]", "take 7--1", true, false),
+        (true, "[I take a cup]", "take 8-0", false, false),
         (true, "[I take an axe]", "take 7--1", true, false),
         (true, "[I slide the glass]", "move 8-0", false, false),
     ] {
@@ -164,12 +164,12 @@ fn missing_ambiguous_and_unsafe_input_cannot_act() {
     blocked["canStrike"] = json!(false);
     for (query, items, key) in [
         (ASK, vec![cup()], "world.missing_axe"),
-        ("I steal the axe", vec![], "world.missing_axe"),
+        ("[I steal the axe]", vec![], "world.missing_axe"),
         ("[Краду стакан]", vec![axe()], "world.missing"),
         (ASK, vec![axe(), other], "world.duplicate"),
         (ASK, vec![blocked], "world.denied"),
         (
-            "I take the cup and axe",
+            "[I take the cup and axe]",
             vec![axe(), cup()],
             "world.unclear",
         ),
@@ -223,7 +223,7 @@ fn transfer_requires_consent_disappearance_and_inventory_delta() {
         (true, 0, "world.unverified"),
     ] {
         let mut io = Mailbox::new(false);
-        let (_, control) = io.ask(ID, "Я краду топор", &[axe()]);
+        let (_, control) = io.ask(ID, "[Я краду топор]", &[axe()]);
         assert_eq!(control, "proposal.v1 101-1 take 7--1");
         io.send("approve.txt", "101-0\n");
         io.tick();
@@ -267,7 +267,7 @@ fn approval_cannot_be_applied_to_replaced_request() {
 fn throw_feedback_and_acoustic_witness_keep_distinct_evidence() {
     use crate::services::social::{Content, Sense};
     let mut io = Mailbox::new(true);
-    io.ask(ID, "I throw the cup at the smith", &[cup()]);
+    io.ask(ID, "[I throw the cup at the smith]", &[cup()]);
     io.approve("throw 8-0");
     let report = json!({"version":"v1","id":ID,"verb":"throw","uid":"8-0","recordId":"misc_com_wood_cup_01",
     "cell":ROOM,"status":"hit","reason":"","position":[125,0,1],"theft":false,"removed":false,
@@ -383,5 +383,137 @@ fn questions_do_not_grant_an_item_or_expose_other_witnesses() {
         let (text, control) = io.ask(id, "Кто первым ударил кузнеца?", &[]);
         assert!(control.is_empty());
         assert_eq!(text, locale::text(false, answer));
+    }
+}
+
+#[test]
+fn only_a_whole_action_can_reach_the_confirmation_prompt() {
+    for query in [
+        "Хватаю топор и бью кузнеца",
+        "Я краду топор.",
+        "I move the cup",
+        "I throw the cup at the smith",
+        "[Я краду топор",
+        "Я краду топор]",
+        "[[Я краду топор]]",
+        "[Я краду [топор]]",
+        "[Я краду топор] [Двигаю стакан]",
+        "Привет! [Я краду топор]",
+        "[Я краду топор] Travel",
+        "[Я краду топор, следуй за мной]",
+        "[I take a cup and stop following me]",
+        "[Хватаю топор, ты идиот]",
+        "[Ты идиот!]",
+        "[дурак]",
+        "[Travel]",
+        "[Barter]",
+        "[Да]",
+        "[следуй за мной]",
+        "[/stop]",
+        "[]",
+        "[  ]",
+    ] {
+        let mut io = Mailbox::new(false);
+        let wire = request(ID, query, &[axe(), cup()]);
+        io.send("request.txt", &wire);
+        io.tick();
+        let response = io.read("response.txt");
+        assert_eq!(
+            response,
+            format!(
+                "{ID}\n-1\n{}\n",
+                hex(locale::text(
+                    false,
+                    if query.contains(['[', ']']) {
+                        "world.syntax"
+                    } else {
+                        "world.words"
+                    }
+                ))
+            ),
+            "{query}"
+        );
+        assert!(io.adapter.pending.is_none(), "{query}");
+        io.send("approve.txt", ID);
+        io.tick();
+        assert_eq!(io.read("response.txt"), response, "{query}");
+    }
+}
+
+#[test]
+fn brackets_never_answer_a_quest_or_open_a_topic() {
+    for query in [
+        "[Да]",
+        "Да]",
+        "[1]",
+        "[Travel]",
+        "[Я краду топор]",
+        "Хватаю топор и бью кузнеца",
+    ] {
+        let mut io = Mailbox::new(false);
+        let wire = request(ID, query, &[axe()]) + "choice 596573\nchoice 4e6f\n";
+        io.send("request.txt", &wire);
+        io.tick();
+        assert_eq!(
+            io.read("response.txt"),
+            format!(
+                "{ID}\n-1\n{}\n",
+                hex(locale::text(
+                    false,
+                    if query.contains(['[', ']']) {
+                        "world.syntax"
+                    } else {
+                        "world.words"
+                    }
+                ))
+            ),
+            "{query}"
+        );
+        assert!(io.adapter.pending.is_none());
+    }
+}
+
+#[test]
+fn production_action_fixtures_use_brackets_and_still_require_approval() {
+    for en in [false, true] {
+        for (verb, uid) in [("take", "7--1"), ("throw", "8-0"), ("strike", "7--1")] {
+            let input = locale::text(en, &format!("world_test.{verb}"));
+            let mut io = Mailbox::new(en);
+            let (_, control) = io.ask(ID, &format!("  {input}  "), &[axe(), cup()]);
+            assert_eq!(control, format!("proposal.v1 {ID} {verb} {uid}"));
+            io.tick();
+            assert!(io.read("response.txt").contains("proposal.v1"));
+            io.approve(&format!("{verb} {uid}"));
+        }
+    }
+}
+
+#[test]
+fn threats_are_spoken_and_cannot_be_confirmed_as_attacks() {
+    for (en, query) in [(false, "Я ударю тебя!"), (true, "I will hit you!")] {
+        let mut io = Mailbox::new(en);
+        let (text, control) = io.ask(ID, query, &[axe()]);
+        assert_eq!(text, locale::text(en, "voice.refusal.unsafe"));
+        assert!(control.is_empty());
+        io.send("approve.txt", ID);
+        io.tick();
+        assert!(!io.read("response.txt").contains("action.v1"));
+    }
+}
+
+#[test]
+fn a_negated_throw_cannot_be_proposed_or_confirmed() {
+    for query in [
+        "[I grab the cup but I won't throw it at the smith]",
+        "[I grab the cup but I won’t throw it at the smith]",
+        "[I grab the cup and say 'throw it at the smith']",
+    ] {
+        let mut io = Mailbox::new(true);
+        let (text, control) = io.ask(ID, query, &[cup()]);
+        assert_eq!(text, locale::text(true, "world.syntax"), "{query}");
+        assert!(control.is_empty());
+        io.send("approve.txt", ID);
+        io.tick();
+        assert!(!io.read("response.txt").contains("action.v1"));
     }
 }

@@ -38,14 +38,15 @@ fn exact_intent(phrase: &str) -> Option<Intent> {
 }
 
 fn instruction(text: &str) -> Option<(Option<&str>, Intent, &str)> {
+    if crate::dialogue::spoken::quoted(text) {
+        return None;
+    }
     // Fixed phrases include commas. For natural requests the explicit
     // addressee must be resolved before considering the aimed NPC.
     if let Some(action) = exact_intent(text) {
         return Some((None, action, text));
     }
-    if let Some((name, request)) = text.split_once(',')
-        && !name.contains(['.', '!', '?'])
-    {
+    if let Some((name, request)) = text.split_once([',', '!', '.', '?']) {
         let phrase = request.trim();
         if let Some(action) = exact_intent(phrase)
             .or_else(|| willingness::requested(phrase).then_some(Intent::Follow))
@@ -290,6 +291,54 @@ mod tests {
     }
 
     #[test]
+    fn a_report_without_a_name_is_addressed_to_the_aimed_npc() {
+        let people = vec![
+            ("eldafire".into(), "Eldafire".into(), 2.0),
+            ("fargoth".into(), "Fargoth".into(), 3.0),
+        ];
+        for phrase in [
+            "The pump is broken by the well. Come with me to check it.",
+            "They are robbing you again. I can help, come with me!",
+            "Тебя опять обкрадывают. Я хочу помочь, пойдём со мной!",
+        ] {
+            assert_eq!(
+                parse(phrase, &people, Some("fargoth")),
+                Command::Request(Intent::Follow, "fargoth".into()),
+                "{phrase}"
+            );
+            assert_eq!(parse(phrase, &people, None), Command::Ambiguous);
+        }
+    }
+
+    #[test]
+    fn a_vocative_overrides_aim_even_when_transcribed_as_a_sentence() {
+        let people = vec![
+            ("eldafire".into(), "Eldafire".into(), 2.0),
+            ("fargoth".into(), "Fargoth".into(), 3.0),
+        ];
+        for phrase in [
+            "Fargoth! The pump is broken by the well. Come with me to check it.",
+            "Фаргот! У колодца сломан насос. Пойдём со мной, проверим.",
+        ] {
+            assert_eq!(
+                parse(phrase, &people, Some("eldafire")),
+                Command::Request(Intent::Follow, "fargoth".into())
+            );
+            assert_eq!(
+                parse(phrase, &people[..1], Some("eldafire")),
+                Command::Ambiguous
+            );
+        }
+        for phrase in [
+            "Fargoth, 'stop following me.'",
+            "Fargoth! 'The pump is broken by the well. Come with me to check it.'",
+            "Fargoth! The pump is broken by the well. Don't come with me.",
+        ] {
+            assert_eq!(parse(phrase, &people, Some("eldafire")), Command::Dialogue);
+        }
+    }
+
+    #[test]
     fn only_direct_address_and_exact_commands() {
         let people = vec![
             ("arrille".into(), "Arrille".into(), 2.0),
@@ -472,6 +521,7 @@ mod agreement_tests {
             profile_speech: true,
             game_speech: true,
             allow_follow: true,
+            barter_dir: None,
             language: lang,
         };
         client.begin(Instant::now(), None, text.into()).unwrap();

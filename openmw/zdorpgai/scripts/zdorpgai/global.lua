@@ -509,6 +509,19 @@ local function processIncomingMessage(msg)
         handleSpeech(msg)
     elseif harnessSession and (msg.type == 'HarnessFollow' or msg.type == 'HarnessStop') then
         handleAction(msg)
+    elseif harnessSession and msg.type == 'HarnessBarter' then
+        local data=msg.data or {}
+        local npc = activeNpcs[data.npcId]
+        for _, other in ipairs(world.activeActors) do
+            if other ~= npc and other.recordId == data.npcId then return end
+        end
+        if data.sessionId==harnessSession and playerObject and npc and npc:isValid()
+            and npc.enabled and playerObject.cell==npc.cell and not types.Actor.isDead(npc)
+            and not types.Actor.isDead(playerObject) and not core.isWorldPaused()
+            and (npc.position-playerObject.position):length()<220
+            and types.NPC.record(npc).servicesOffered.Barter then
+            playerObject:sendEvent('HarnessBarter',{sessionId=harnessSession, target=npc, ticket=data.ticket})
+        end
     elseif harnessSession and msg.type == 'HarnessStatus' then
         local text = msg.data and msg.data.text
         if playerObject and type(text) == 'string' and #text <= 256 then
@@ -723,6 +736,13 @@ return {
     },
     eventHandlers = {
         ZdorpgTargetChanged = onTargetChanged,
+        HarnessFreeLine = function(data)
+            if harnessSession and data.sessionId==harnessSession and playerObject
+                and data.player==playerObject and type(data.hex)=='string'
+                and #data.hex<=2048 and data.hex:match('^%x+$') and not inputHeld then
+                publish('HarnessFreeLine',{sessionId=harnessSession,hex=data.hex,npcId=data.npcId})
+            end
+        end,
         HarnessInput = onInput,
         HarnessSpeechSetting = onSpeechSetting,
         HarnessMovement = onMovement,

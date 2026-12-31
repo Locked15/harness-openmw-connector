@@ -10,9 +10,21 @@ fn contains(words: &str, phrase: &str) -> bool {
 
 // Keep punctuation until after checking whether this is a quotation or
 // reported speech. Neither can authorize an action in the native window.
-pub(super) fn quoted(query: &str) -> bool {
-    let text = query.trim();
-    text.contains(['"', '«', '»', '“', '”', '„', '‘', '`']) || text.starts_with('\'')
+pub(crate) fn quoted(query: &str) -> bool {
+    // Apostrophes inside words ("I'd", "won't") survive as speech.
+    // Check quotes before stripping the addressee or normalizing punctuation.
+    let mut previous_letter = false;
+    let mut chars = query.chars().peekable();
+    while let Some(c) = chars.next() {
+        if matches!(c, '"' | '«' | '»' | '“' | '”' | '„' | '‘' | '`')
+            || (matches!(c, '\'' | '’')
+                && !(previous_letter && chars.peek().is_some_and(|next| next.is_alphanumeric())))
+        {
+            return true;
+        }
+        previous_letter = c.is_alphanumeric();
+    }
+    false
 }
 
 fn travel_request(query: &str, words: &str) -> bool {
@@ -125,11 +137,14 @@ fn topic_matches(words: &str, label: &str) -> bool {
 }
 
 pub(super) fn select(request: &Request) -> Option<usize> {
-    if request.kind != Kind::Ask {
+    if request.kind != Kind::Ask || request.query.contains(['[', ']']) {
         return None;
     }
     let words = normalize(&request.query);
-    if words.is_empty() || quoted(&request.query) {
+    if words.is_empty()
+        || quoted(&request.query)
+        || (super::world::player_action(&words) && !mentions(&words, "intent.travel"))
+    {
         return None;
     }
     let actions = &request.actions;
