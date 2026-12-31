@@ -237,7 +237,7 @@ struct Offer {
 #[derive(Default)]
 pub(super) struct World {
     offer: Option<Offer>,
-    memory: Option<Memory>,
+    pub(super) branch: Option<String>,
     start: Option<Instant>,
 }
 
@@ -248,14 +248,15 @@ impl World {
             .elapsed()
             .as_millis() as u64
     }
-    pub(super) fn social(&mut self) -> Result<Social<'_>> {
-        if self.memory.is_none() {
-            self.memory = Some(Memory::open(":memory:")?)
-        }
-        Ok(Social::new(self.memory.as_mut().unwrap(), "session"))
+    fn branch(&self) -> &str {
+        self.branch.as_deref().unwrap_or("session")
     }
 
-    pub(super) fn observe(&mut self, r: &Request) -> Result<i16> {
+    pub(super) fn social<'a>(&self, memory: &'a mut Memory) -> Social<'a> {
+        Social::new(memory, self.branch())
+    }
+
+    pub(super) fn observe(&mut self, r: &Request, memory: &mut Memory) -> Result<i16> {
         let Some(state) = &r.state else { return Ok(0) };
         if r.kind != Kind::Ask {
             return Ok(0);
@@ -264,14 +265,15 @@ impl World {
             .scene
             .as_ref()
             .map(|s| &s.target.uid)
+            .or(r.instance.as_ref())
             .unwrap_or(&state.actor);
         let now = self.time();
-        let mut social = self.social()?;
+        let mut social = self.social(memory);
         let authority = locale::mentions(&locale::normalize(&r.query), "social_intent.authority")
             .then(|| "unspecified".to_string());
         social.record(EventV1 {
             version: Version::V1,
-            branch: "session".into(),
+            branch: self.branch().into(),
             key: r.id.clone(),
             time_ms: now,
             witnesses: vec![actor.clone()],
@@ -283,12 +285,12 @@ impl World {
         })?;
         Ok(social.trust(actor, "player")?)
     }
-    fn recall(&mut self, r: &Request) -> Result<&'static str> {
+    fn recall(&self, r: &Request, memory: &mut Memory) -> Result<&'static str> {
         use crate::services::social::Perception;
         let Some(scene) = r.scene.as_ref() else {
             return Ok("world.unknown");
         };
-        let observations = self.social()?.observations(&scene.target.uid)?;
+        let observations = self.social(memory).observations(&scene.target.uid)?;
         let mut incident = None;
         let mut answer = "world.unknown";
         for o in observations.iter().rev() {
@@ -318,7 +320,13 @@ impl World {
         Ok(answer)
     }
 
-    pub(super) fn receive(&mut self, r: &mut Request, dir: &Path, en: bool) -> Result<bool> {
+    pub(super) fn receive(
+        &mut self,
+        r: &mut Request,
+        dir: &Path,
+        en: bool,
+        memory: &mut Memory,
+    ) -> Result<bool> {
         if self.offer.as_ref().is_some_and(|o| !o.issued) {
             self.offer = None;
         }
@@ -329,7 +337,7 @@ impl World {
         let reply =
             |message: &str, control: &str| respond_control(dir, &r.id, None, message, control);
         match decision {
-            Decision::Recall => reply(line(self.recall(r)?), "")?,
+            Decision::Recall => reply(line(self.recall(r, memory)?), "")?,
             Decision::Locate => {
                 let key = match locate(r) {
                     Ok(item)
@@ -397,7 +405,7 @@ impl World {
         }
         Ok(true)
     }
-    pub(super) fn poll(&mut self, dir: &Path, en: bool) -> Result<()> {
+    pub(super) fn poll(&mut self, dir: &Path, en: bool, memory: &mut Memory) -> Result<()> {
         let Some(offer) = &mut self.offer else {
             return Ok(());
         };
@@ -431,7 +439,7 @@ impl World {
         let key = match result {
             Ok(confirmed) => {
                 let now = self.time();
-                confirmed.record(&mut self.social()?, "session", now)?;
+                confirmed.record(&mut self.social(memory), self.branch(), now)?;
                 println!(
                     "world verified status={:?} theft={} damage={} killed={}",
                     confirmed.status, confirmed.theft, confirmed.damage, confirmed.killed

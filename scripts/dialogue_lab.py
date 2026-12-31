@@ -24,9 +24,13 @@ def options(argv=None):
     parser.add_argument("--live", type=Path, metavar="PROFILE", help="Explicitly enable live chat")
     parser.add_argument("--ui", choices=("ru", "en"), help="Default: match dialogue language")
     parser.add_argument("--in-world", action="store_true", help="Enable H and the Lua bridge in a dedicated profile")
+    parser.add_argument("--world", help="Opt into private SQLite text history for this world (--in-world)")
     parser.add_argument("--en", action="store_true", help="Use English dialogue")
     parser.add_argument("--start", metavar="CELL", help="Skip the menu and start a new game here")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.world is not None and (not args.in_world or not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", args.world)):
+        parser.error("--world requires --in-world and a simple world identifier")
+    return args
 
 
 def plain(path, directory=False):
@@ -179,6 +183,8 @@ def launch(args, artifact, digest, dialogue_profile, env):
         (profile / "openmw.log").touch(exist_ok=True)
         client_cmd = [ROOT / "target/debug/harness", "run", profile / "Zdo",
                       profile / "openmw.log", dialogue_profile, "--allow-follow", f"--dialogue-dir={ipc}"]
+    if args.world:
+        client_cmd.append(f"--world={args.world}")
     if args.live:
         client_cmd.append("--live")
     if args.ui:
@@ -199,7 +205,7 @@ def launch(args, artifact, digest, dialogue_profile, env):
     client_log = profile / "dialogue-client.log"
     print(f"Profile: {profile}\nClient log: {client_log}", flush=True)
     with client_log.open("wb") as out, (profile / "dialogue-game.log").open("wb") as game_log:
-        client = subprocess.Popen(client_cmd, cwd=game, stdin=subprocess.DEVNULL, stdout=out,
+        client = subprocess.Popen(client_cmd, cwd=ROOT if args.world else game, stdin=subprocess.DEVNULL, stdout=out,
                                   stderr=subprocess.STDOUT, start_new_session=True)
         try:
             end = time.monotonic() + 10

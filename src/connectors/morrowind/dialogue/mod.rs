@@ -11,11 +11,12 @@ mod world;
 
 use crate::{
     ipc::publish,
+    memory::Memory,
     providers::{Profile, Provider},
     replay::Result,
 };
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     fs::{self, OpenOptions},
     io::{self, Read},
     path::Path,
@@ -111,6 +112,7 @@ struct Request {
     context: String,
     actions: Vec<Action>,
     state: Option<social::Snapshot>,
+    instance: Option<String>,
     flags: Option<[bool; 6]>,
     profession: Option<String>,
     destination: Option<String>,
@@ -140,6 +142,15 @@ pub(crate) fn decode(hex: &str, limit: usize) -> Option<String> {
 }
 
 impl Request {
+    fn memory_key(&self) -> Option<String> {
+        let actor = &self.state.as_ref()?.actor;
+        let instance = self.instance.as_deref()?;
+        Some(crate::connectors::morrowind::memory_key(
+            actor,
+            Some(instance),
+        ))
+    }
+
     fn parse(source: &str) -> Option<Self> {
         let mut lines = source.lines();
         let id = lines.next()?.to_owned();
@@ -166,6 +177,7 @@ impl Request {
         }
         let mut actions = Vec::new();
         let mut state = None;
+        let mut instance = None;
         let mut scene = None;
         let mut flags = None;
         let mut profession = None;
@@ -195,6 +207,19 @@ impl Request {
             }
             if kind == "social.v1" && state.is_none() {
                 state = Some(social::Snapshot::parse(hex)?);
+                continue;
+            }
+            if kind == "instance.v1" && instance.is_none() {
+                let actor = &state.as_ref()?.actor;
+                let id = decode(hex, 128)?;
+                if actor.len() > 128
+                    || actor.chars().any(char::is_control)
+                    || id.trim().is_empty()
+                    || id.chars().any(char::is_control)
+                {
+                    return None;
+                }
+                instance = Some(id);
                 continue;
             }
             if kind == "equipped.v1" {
@@ -242,6 +267,7 @@ impl Request {
             context,
             actions,
             state,
+            instance,
             flags,
             profession,
             destination,
@@ -298,6 +324,7 @@ fn respond_control(
 }
 
 struct Job {
+    history: Vec<(String, String)>,
     trust: i16,
     request: Request,
     index: Option<usize>,
@@ -314,6 +341,7 @@ impl Job {
             route::select(&request)
         };
         Self {
+            history: Vec::new(),
             trust: 0,
             request,
             index,
@@ -351,7 +379,17 @@ struct Pending {
     answer: Option<Answer>,
 }
 
+struct Exchange {
+    id: String,
+    epoch: u64,
+    actor: String,
+    question: String,
+    reply: String,
+    published: Instant,
+}
+
 struct Adapter {
+    awaiting_receipt: VecDeque<Exchange>,
     world: world::World,
     seen: HashSet<String>,
     pending: Option<Pending>,
@@ -381,6 +419,7 @@ impl Adapter {
         });
         Self {
             world: world::World::default(),
+            awaiting_receipt: VecDeque::new(),
             seen: HashSet::new(),
             pending: None,
             english,
@@ -389,8 +428,36 @@ impl Adapter {
         }
     }
 
-    fn poll(&mut self, dir: &Path) -> Result<()> {
-        self.world.poll(dir, self.english)?;
+    fn receipt(&mut self, id: &str, memory: &mut Memory) -> Result<()> {
+        if let Some(index) = self.awaiting_receipt.iter().position(|p| p.id == id) {
+            let p = self.awaiting_receipt.remove(index).unwrap();
+            if p.epoch == memory.epoch() && p.published.elapsed() < Duration::from_secs(8) {
+                memory.remember_turn(&p.actor, &p.question, &p.reply)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn clear_branch(&mut self, branch: Option<String>) {
+        self.pending = None;
+        self.awaiting_receipt.clear();
+        self.world = world::World::default();
+        self.world.branch = branch;
+    }
+
+    fn reset(&mut self, dir: &Path, branch: &str) -> Result<()> {
+        self.clear_branch(Some(branch.to_owned()));
+        // Retire the entire old mailbox including unseen proposals. Keeping
+        // seen IDs also fences late HTTP completions from a previous save.
+        let old = snapshot(&dir.join("request.txt"))?;
+        if let Some(id) = old.lines().next().filter(|s| valid_id(s)) {
+            self.seen.insert(id.to_owned());
+        }
+        Ok(())
+    }
+
+    fn poll(&mut self, dir: &Path, memory: &mut Memory) -> Result<()> {
+        self.world.poll(dir, self.english, memory)?;
         let input = dir.join("request.txt");
         let body = snapshot(&input)?;
         let Some(id) = body.lines().next().filter(|s| valid_id(s)) else {
@@ -410,12 +477,21 @@ impl Adapter {
             if follow::handle(dir, &request, self.english)? {
                 return Ok(());
             }
-            if self.world.receive(&mut request, dir, self.english)? {
+            if self
+                .world
+                .receive(&mut request, dir, self.english, memory)?
+            {
                 return Ok(());
             }
-            let trust = self.world.observe(&request)?;
+            let trust = self.world.observe(&request, memory)?;
             let mut job = Job::new(request, self.english);
             job.trust = trust;
+            if matches!(job.request.kind, Kind::Ask | Kind::Rewrite)
+                && job.index.is_none()
+                && let Some(actor) = job.request.memory_key()
+            {
+                job.history = memory.recent_turns(&actor)?;
+            }
             self.pending = Some(Pending {
                 snapshot: body.clone(),
                 job: Arc::new(job),
@@ -452,6 +528,23 @@ impl Adapter {
             // against its current NPC and option snapshot before dispatch.
             if body == snapshot(&input)? {
                 respond(dir, id, job.index, &answer.text)?;
+                if job.request.kind == Kind::Ask
+                    && job.index.is_none()
+                    && !answer.text.is_empty()
+                    && let Some(actor) = job.request.memory_key()
+                {
+                    if self.awaiting_receipt.len() == 32 {
+                        self.awaiting_receipt.pop_front();
+                    }
+                    self.awaiting_receipt.push_back(Exchange {
+                        id: id.to_owned(),
+                        epoch: memory.epoch(),
+                        actor,
+                        question: job.request.query.clone(),
+                        reply: answer.text.clone(),
+                        published: Instant::now(),
+                    });
+                }
                 println!(
                     "dialogue kind={} source={}",
                     job.request.kind.label(),
@@ -495,8 +588,10 @@ pub fn run(args: &[String]) -> Result<()> {
     let stop = stopping.clone();
     ctrlc::set_handler(move || stop.store(true, Ordering::Relaxed))?;
     println!("Dialogue ready. Ctrl+C to stop.");
+    let mut memory = Memory::open(":memory:")?;
+    let mut stamp = snapshot(&connection.dir.join("reset.txt"))?;
     while !stopping.load(Ordering::Relaxed) {
-        connection.poll()?;
+        connection.standalone(&mut memory, &mut stamp)?;
         thread::sleep(INTERVAL);
     }
     Ok(())
@@ -566,8 +661,29 @@ impl Connection {
             _lock: lock,
         })
     }
-    pub(crate) fn poll(&mut self) -> Result<()> {
-        self.adapter.poll(&self.dir)
+    // Without h1 there is no trustworthy save checkpoint. Forget the prior
+    // world entirely instead of reusing its witnesses after a load.
+    fn standalone(&mut self, memory: &mut Memory, stamp: &mut String) -> Result<()> {
+        let marker = snapshot(&self.dir.join("reset.txt"))?;
+        if marker != *stamp {
+            *stamp = marker;
+            self.adapter.clear_branch(None);
+            memory.load_checkpoint(None)?;
+        }
+        if !self.adapter.awaiting_receipt.is_empty() {
+            let shown = snapshot(&self.dir.join("displayed.txt"))?;
+            self.receipt(shown.trim(), memory)?;
+        }
+        self.poll(memory)
+    }
+    pub(crate) fn poll(&mut self, memory: &mut Memory) -> Result<()> {
+        self.adapter.poll(&self.dir, memory)
+    }
+    pub(crate) fn reset(&mut self, branch: &str) -> Result<()> {
+        self.adapter.reset(&self.dir, branch)
+    }
+    pub(crate) fn receipt(&mut self, id: &str, memory: &mut Memory) -> Result<()> {
+        self.adapter.receipt(id, memory)
     }
 }
 #[cfg(test)]

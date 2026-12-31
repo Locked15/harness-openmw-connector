@@ -3,7 +3,8 @@ package.path = 'openmw/zdorpgai/?.lua;' .. package.path
 local json = require('scripts.zdorpgai.json')
 local cell = {name = 'Tavern'}
 local player = {recordId='player', cell=cell, position={x=0,y=0,z=0}}
-local npc = {recordId='merchant', cell=cell, position={x=100,y=0,z=0}}
+local npc = {recordId='merchant', id='0x000010', cell=cell, position={x=100,y=0,z=0}}
+local replacement = {recordId=npc.recordId, id='0x000011', cell=cell, position=npc.position}
 local now, paused, down, active, mode, target = 0, false, false, true, nil, npc
 local audio, stopped, failSay = 0, 0, false
 local hud, messages = {}, {}
@@ -65,7 +66,7 @@ end
 package.loaded['openmw.self'] = {object=player, isActive=function() return active end}
 package.loaded['openmw.types'] = {
     NPC={
-        objectIsInstance=function(actor) return actor == npc end,
+        objectIsInstance=function(actor) return actor == npc or actor == replacement end,
         record=function() return {name='Trader'} end,
     },
     Actor={isDead=function(actor) return actor.dead end},
@@ -127,7 +128,8 @@ frame(true)
 command('HarnessStatus',{text='Invalid'})
 assert(#messages == count and not hud.Invalid)
 command('GetCharactersWhoHear',{characterId='player'})
-assert(not last('GetCharactersWhoHear').data.characters[1].name)
+local legacy = last('GetCharactersWhoHear').data.characters[1]
+assert(not legacy.name and not legacy.instanceId)
 content = 'session:h1-stale\n{"id":1,"type":"HarnessStatus","data":{"text":"Old"}}\n'
 poll()
 poll()
@@ -141,7 +143,7 @@ assert(#messages == count)
 frame(false)
 frame(true)
 local press = last('HarnessPress')
-assert(press.data.playerId=='player' and press.data.npcId=='merchant')
+assert(press.data.playerId=='player' and press.data.npcId=='merchant' and press.data.instanceId==npc.id)
 count = #messages
 frame(true,0.249)
 assert(#messages == count)
@@ -153,7 +155,8 @@ count = #messages
 frame(false,0.5)
 assert(#messages == count)
 command('GetCharactersWhoHear',{characterId='player'})
-assert(last('GetCharactersWhoHear').data.characters[1].name=='Trader')
+local entry = last('GetCharactersWhoHear').data.characters[1]
+assert(entry.name=='Trader' and entry.instanceId==npc.id)
 command('HarnessStatus',{text='Слушаю'})
 assert(hud['Слушаю'])
 command('HarnessStatus',{text=''})
@@ -184,13 +187,37 @@ assert(not last('HarnessPress').data.npcId)
 frame(false,1.3)
 last('HarnessCancel')
 
-local speech={npcId='merchant', text='Ответ', durationSec=2, mp3Name='voice_001.mp3'}
+local speech={npcId='merchant', instanceId=npc.id, text='Ответ', durationSec=2, mp3Name='voice_001.mp3'}
 command('HarnessSubtitle',speech)
 local receipt=last('HarnessReceipt')
 assert(receipt.responseTo==id and receipt.data.npcId=='merchant' and receipt.data.audio==false)
+assert(receipt.data.instanceId==npc.id)
 assert(hud['Trader: Ответ'] and audio==0)
 command('HarnessInterrupt')
 assert(not hud['Trader: Ответ'] and stopped==0)
+local free = {sessionId='h1-one', player=player, npcId=npc.recordId, instanceId=npc.id, hex='6162'}
+global.eventHandlers.HarnessFreeLine(free)
+assert(last('HarnessFreeLine').data.instanceId==npc.id)
+local world = package.loaded['openmw.world']
+world.activeActors = {player,replacement}
+command('GetCharactersWhoHear',{characterId='player'})
+assert(last('GetCharactersWhoHear').data.characters[1].instanceId==replacement.id)
+command('GetNpcInfo',{npcId=npc.recordId,instanceId=npc.id})
+assert(last('GetNpcInfo').data.error=='not_found')
+count = #messages
+global.eventHandlers.HarnessFreeLine(free)
+global.eventHandlers.HarnessInput({sessionId='h1-one',kind='HarnessPress',playerId='player',
+    npcId=npc.recordId,instanceId=npc.id})
+command('SayMp3File',speech)
+command('HarnessSubtitle',speech)
+speech.instanceId=nil
+command('HarnessSubtitle',speech)
+speech.instanceId=npc.id
+assert(#messages==count and audio==0 and not hud['Trader: Ответ'])
+world.activeActors = {npc,player,replacement}
+command('GetCharactersWhoHear',{characterId='player'})
+assert(not next(last('GetCharactersWhoHear').data.characters))
+world.activeActors = {npc,player}
 count = #messages
 npc.dead = true
 command('HarnessSubtitle',speech)
@@ -371,7 +398,8 @@ if not arg[1] then
     function npc:harnessBarterTicket(token) assert(not armed) armed=token end
     function npc:activateBy(who) assert(who==require('openmw.self') and armed=='125') opened=true end
     local function stage(key, session)
-        localScript.eventHandlers.HarnessBarter({sessionId=session or 'h1-four',target=npc,ticket=key})
+        localScript.eventHandlers.HarnessBarter({sessionId=session or 'h1-five',target=npc,
+            instanceId=npc.id,ticket=key})
     end
     stage('123')
     focus=player
@@ -382,6 +410,7 @@ if not arg[1] then
     self.controls.sneak=true
     stage('124')
     self.controls.sneak=false
+    command('HarnessBarter',{sessionId='h1-five',npcId=npc.recordId,instanceId=replacement.id,ticket='123'})
     assert(not armed and not opened)
     stage('125')
     assert(opened)

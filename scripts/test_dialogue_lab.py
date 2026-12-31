@@ -56,7 +56,7 @@ class DialogueLab(unittest.TestCase):
             return subprocess.CompletedProcess(cmd, 0)
 
         def stub_spawn(cmd, **kwargs):
-            self.assertEqual(kwargs["cwd"], self.game)
+            self.assertEqual(kwargs["cwd"], lab.ROOT if "--world=pilot" in cmd else self.game)
             self.assertTrue(kwargs["start_new_session"])
             if cmd[0] == lab.ROOT / "target/debug/harness":
                 if cmd[1] == "run":
@@ -130,6 +130,18 @@ class DialogueLab(unittest.TestCase):
         self.assertNotIn("--mic",client.args[0])
         self.assertNotIn("--live",client.args[0])
         self.assertIn(f"C:\\{profile.name}",wine.args[0])
+
+    def test_named_memory_is_explicit_and_outside_the_bottle(self):
+        for flags in (["--world", "pilot"], ["--in-world", "--world", "../escape"]):
+            with patch("sys.stderr"), self.assertRaises(SystemExit):
+                self.launch(*flags)
+        lab.subprocess.Popen.assert_not_called()
+        self.launch("--in-world", "--world", "pilot")
+        client, wine = lab.subprocess.Popen.call_args_list
+        self.assertIn("--world=pilot", client.args[0])
+        self.assertEqual(client.kwargs["cwd"], lab.ROOT)
+        self.assertNotIn("--world=pilot", wine.args[0])
+        self.assertEqual(wine.kwargs["cwd"], self.game)
 
     def test_explicit_chat_language_and_cell(self):
         profile = self.lab / "custom.toml"

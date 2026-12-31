@@ -66,6 +66,7 @@ fn read_probe(input: &mut impl Read, samples: usize) -> std::io::Result<Vec<i16>
 struct Hold {
     device: Option<Capture>,
     aim: Option<String>,
+    instance: Option<String>,
     since: Instant,
     pulse: Instant,
 }
@@ -81,7 +82,9 @@ struct Turn {
     id: u64,
     start: Instant,
     aim: Option<String>,
+    aimed_instance: Option<String>,
     candidates: Vec<Candidate>,
+    instances: std::collections::HashMap<String, String>,
     pcm: Option<Vec<i16>>,
     question: String,
     npc: String,
@@ -91,6 +94,25 @@ struct Turn {
     stages: [u128; 5],
 }
 impl Turn {
+    fn instance(&self) -> Option<&str> {
+        self.instances.get(&self.npc).map(String::as_str)
+    }
+
+    fn key(&self, id: &str) -> String {
+        crate::connectors::morrowind::memory_key(id, self.instances.get(id).map(String::as_str))
+    }
+
+    fn still_present(&self, view: &target::Snapshot) -> bool {
+        view.instances.get(&self.npc) == self.instances.get(&self.npc)
+            && view.people.iter().any(|a| a.0 == self.npc)
+    }
+
+    fn bind(&self, data: &mut Value) {
+        if let Some(instance) = self.instance() {
+            data["instanceId"] = json!(instance);
+        }
+    }
+
     fn mark(&mut self, step: usize) {
         self.stages[step] = self.start.elapsed().as_micros();
     }
@@ -188,6 +210,12 @@ impl Client {
             return Ok(());
         }
         self.cancel()?;
+        let instance = actor_id(&data["instanceId"]);
+        if !target::same_instance(data, instance.as_deref())
+            || (instance.is_some() && actor_id(&data["npcId"]).is_none())
+        {
+            return self.status("voice.status.missing");
+        }
         if self.live && !self.microphone {
             return self.status("voice.status.text");
         }
@@ -211,6 +239,7 @@ impl Client {
         self.hold = Some(Hold {
             device,
             aim: self.aim.clone(),
+            instance,
             since: now,
             pulse: now,
         });
@@ -250,9 +279,33 @@ impl Client {
         if pcm.is_empty() || pcm.iter().all(|x| *x == 0) {
             return self.cancel();
         }
-        self.begin(start, Some(pcm), String::new())
+        self.begin_for_instance(start, Some(pcm), String::new(), hold.instance)
+    }
+    fn begin_aimed(
+        &mut self,
+        start: Instant,
+        pcm: Option<Vec<i16>>,
+        question: String,
+        data: &Value,
+    ) -> Result<()> {
+        let instance = actor_id(&data["instanceId"]);
+        if !target::same_instance(data, instance.as_deref())
+            || (instance.is_some() && actor_id(&data["npcId"]) != self.aim)
+        {
+            return self.status("voice.status.missing");
+        }
+        self.begin_for_instance(start, pcm, question, instance)
     }
     fn begin(&mut self, start: Instant, pcm: Option<Vec<i16>>, question: String) -> Result<()> {
+        self.begin_for_instance(start, pcm, question, None)
+    }
+    fn begin_for_instance(
+        &mut self,
+        start: Instant,
+        pcm: Option<Vec<i16>>,
+        question: String,
+        aimed_instance: Option<String>,
+    ) -> Result<()> {
         if self.player.is_none() {
             eprintln!("Waiting for player");
             return Ok(());
@@ -262,7 +315,9 @@ impl Client {
             id,
             start,
             aim: self.aim.clone(),
+            aimed_instance,
             candidates: vec![],
+            instances: Default::default(),
             pcm,
             question,
             npc: String::new(),
@@ -313,12 +368,13 @@ impl Client {
             }
             actions::Command::Request(intent, id) => return self.request_action(intent, id),
         }
-        match choose(
-            &turn.candidates,
-            &turn.question,
-            turn.aim.as_deref(),
-            self.last.as_deref(),
-        ) {
+        let last = self.last.as_ref().and_then(|key| {
+            turn.candidates
+                .iter()
+                .find(|c| turn.key(&c.0) == *key)
+                .map(|c| c.0.as_str())
+        });
+        match choose(&turn.candidates, &turn.question, turn.aim.as_deref(), last) {
             Choice::Chosen(id) => self.address(id),
             Choice::Ask => {
                 let job = Job::Classify(turn.question.clone(), turn.candidates.clone());
@@ -348,14 +404,14 @@ impl Client {
                     return self.status("spoken.unavailable");
                 };
                 let offer = spoken::ticket(&id, product);
+                let mut data = json!({"sessionId": self.channel.session_id(),"npcId":id,"ticket":offer.lines().next()});
+                turn.npc = id;
+                turn.bind(&mut data);
                 publish(&dir.join("barter.txt"), offer.as_bytes())?;
                 self.waiting = None;
                 self.turn = None;
                 self.status("")?;
-                self.send(
-                    "HarnessBarter",
-                    json!({"sessionId": self.channel.session_id(),"npcId":id,"ticket":offer.lines().next()}),
-                )?;
+                self.send("HarnessBarter", data)?;
                 return Ok(());
             }
             Intent::Talk => {}
@@ -364,7 +420,7 @@ impl Client {
             id: id.clone(),
             name: name.clone(),
             question: turn.question.clone(),
-            history: self.memory.recent_turns(&id)?,
+            history: self.memory.recent_turns(&turn.key(&id))?,
         };
         turn.npc = id;
         turn.mark(1);
@@ -425,12 +481,13 @@ impl Client {
         }
         Ok(())
     }
-    fn deliver(&mut self, actors: Vec<Candidate>) -> Result<()> {
+    fn deliver(&mut self, actors: target::Snapshot) -> Result<()> {
         let turn = self.turn.as_mut().unwrap();
-        if !actors.iter().any(|a| a.0 == turn.npc) || turn.aim != self.aim {
+        if !turn.still_present(&actors) || turn.aim != self.aim {
             return self.cancel();
         }
         let mut data = json!({"npcId":turn.npc,"text":turn.answer,"durationSec":5.0});
+        turn.bind(&mut data);
         let mut kind = "HarnessSubtitle";
         if self.game_speech
             && self.profile_speech
@@ -458,9 +515,13 @@ impl Client {
     fn response(&mut self, m: &Message) -> Result<()> {
         match (&self.waiting, m.kind.as_str()) {
             (Some(Waiting::List(id)), "GetCharactersWhoHear") if Some(*id) == m.response_to => {
-                let candidates = snapshot(&m.data);
+                let view = snapshot(&m.data);
+                let candidates = view.people;
                 let turn = self.turn.as_mut().unwrap();
                 if candidates.is_empty()
+                    || turn.aimed_instance.as_ref().is_some_and(|expected| {
+                        turn.aim.as_ref().and_then(|id| view.instances.get(id)) != Some(expected)
+                    })
                     || turn
                         .aim
                         .as_ref()
@@ -470,6 +531,7 @@ impl Client {
                     return self.status("voice.status.missing");
                 }
                 turn.candidates = candidates;
+                turn.instances = view.instances;
                 if let Some(pcm) = turn.pcm.take() {
                     self.status("voice.status.transcribing")?;
                     self.submit(Job::Transcribe(pcm))
@@ -497,12 +559,16 @@ impl Client {
             }
             (Some(Waiting::Receipt(id)), "HarnessReceipt") if Some(*id) == m.response_to => {
                 let turn = self.turn.take().unwrap();
-                if m.data["npcId"] != turn.npc || m.data.get("error").is_some() {
+                if m.data["npcId"] != turn.npc
+                    || m.data.get("error").is_some()
+                    || !target::same_instance(&m.data, turn.instance())
+                {
                     return self.cancel();
                 }
+                let key = turn.key(&turn.npc);
                 self.memory
-                    .remember_turn(&turn.npc, &turn.question, &turn.answer)?;
-                self.last = Some(turn.npc);
+                    .remember_turn(&key, &turn.question, &turn.answer)?;
+                self.last = Some(key);
                 self.waiting = None;
                 println!(
                     "turn={} t1,t2,t4,t5,t6_us={:?} audio_call={} t7=unmeasured",
@@ -516,7 +582,9 @@ impl Client {
         }
     }
     fn event(&mut self, event: Event) -> Result<()> {
-        if matches!(event, Event::Reset) {
+        if matches!(event, Event::Reset)
+            || matches!(&event, Event::Message(m) if m.kind == "GameSaveLoad" || (m.kind == "HarnessNewGame" && self.connected))
+        {
             return self.reset_world();
         }
         let n = self.channel.queue.len();
@@ -535,7 +603,6 @@ impl Client {
                     self.memory.save(&key)?;
                 }
             }
-            "GameSaveLoad" => return self.reset_world(),
             "PlayerAdded" => self.player = actor_id(&m.data["playerId"]),
             "CellChange" => {
                 self.last = None;
@@ -575,7 +642,7 @@ impl Client {
                 {
                     return self.status("voice.status.missing");
                 }
-                return self.begin(Instant::now(), None, text);
+                return self.begin_aimed(Instant::now(), None, text, &m.data);
             }
             "HarnessSpeechSetting" if m.data["sessionId"] == self.channel.session_id() => {
                 if let Some(enabled) = m.data["enabled"].as_bool() {
@@ -759,12 +826,33 @@ pub fn run(args: &[String]) -> Result<()> {
         }
         let mut events = vec![];
         while !stopping.load(Ordering::Acquire) {
-            if let Some(adapter) = menu.as_mut() {
-                adapter.poll()?;
-            }
-            tail.poll(log, |e| events.push(e))?;
+            // Preserve engine order: a displayed answer immediately before
+            // HarnessSave belongs to that save, even inside one log read.
+            let caught_up = tail.poll(log, |e| events.push(e))?;
             for event in events.drain(..) {
+                if let Event::DialogueAck(id) = event {
+                    if client.connected
+                        && let Some(adapter) = menu.as_mut()
+                    {
+                        adapter.receipt(&id, &mut client.memory)?;
+                    }
+                    continue;
+                }
+                let epoch = client.memory.epoch();
                 client.event(event)?;
+                if epoch != client.memory.epoch()
+                    && let Some(adapter) = menu.as_mut()
+                {
+                    adapter.reset(client.channel.session_id())?;
+                }
+            }
+            if !caught_up {
+                continue;
+            }
+            if client.connected
+                && let Some(adapter) = menu.as_mut()
+            {
+                adapter.poll(&mut client.memory)?;
             }
             if !client.connected && menu.is_none() && Instant::now() >= client.deadline {
                 return Err("OpenMW handshake timeout".into());

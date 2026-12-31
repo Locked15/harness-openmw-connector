@@ -27,6 +27,7 @@ pub struct Message {
 pub enum Event {
     Message(Message),
     Ack(u64),
+    DialogueAck(String),
     Reset,
 }
 
@@ -55,6 +56,17 @@ impl Lines {
                     match serde_json::from_str(body) {
                         Ok(msg) => emit(Event::Message(msg)),
                         Err(_) => self.malformed += 1,
+                    }
+                } else if let Some((_, body)) = line.split_once("[HARNESS_DIALOGUE_ACK] ") {
+                    let id = body.trim();
+                    if !id.is_empty()
+                        && id.len() <= 96
+                        && id.bytes().any(|b| b.is_ascii_digit())
+                        && id.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+                    {
+                        emit(Event::DialogueAck(id.to_owned()));
+                    } else {
+                        self.malformed += 1;
                     }
                 } else if let Some((_, body)) = line.split_once("[ZDORPG_ACK]") {
                     match body.trim().parse() {
@@ -102,7 +114,9 @@ impl Tail {
             ..Self::default()
         })
     }
-    pub fn poll(&mut self, path: &Path, mut emit: impl FnMut(Event)) -> io::Result<()> {
+    /// Read one bounded chunk. A caller about to act on a different channel
+    /// must first catch up with any save/load messages in this log.
+    pub fn poll(&mut self, path: &Path, mut emit: impl FnMut(Event)) -> io::Result<bool> {
         let mut file = File::open(path)?;
         let meta = file.metadata()?;
         let id = identity(&meta);
@@ -117,7 +131,7 @@ impl Tail {
         let n = file.read(&mut buf)?;
         self.offset += n as u64;
         self.lines.feed(&buf[..n], emit);
-        Ok(())
+        Ok(self.offset >= file.metadata()?.len())
     }
 }
 
@@ -164,6 +178,7 @@ impl Channel {
                 self.queue.clear();
                 None
             }
+            Event::DialogueAck(_) => None,
             Event::Ack(n) => {
                 if self.ready && n <= self.last_out {
                     self.queue.retain(|m| m.id > n);
@@ -210,4 +225,36 @@ impl Channel {
         }
         publish(path, &buf)
     }
+}
+
+#[test]
+fn display_receipts_remain_in_engine_order_and_never_acknowledge_commands() {
+    let mut decoder = Lines::default();
+    let mut output = Vec::new();
+    decoder.feed(b"[12:00:00 I] [HARNESS_DIALOGUE_ACK] 42-", |e| {
+        output.push(e)
+    });
+    decoder.feed(b"7\r\n[ZDORPG_MSG]{\"type\":\"HarnessSave\",\"id\":30}\n[HARNESS_DIALOGUE_ACK] x\n[ZDORPG_ACK] 19\n",|e|output.push(e));
+    assert_eq!(output.len(), 3);
+    assert_eq!(output[0], Event::DialogueAck("42-7".to_owned()));
+    assert!(matches!(&output[1],Event::Message(m) if m.kind=="HarnessSave"));
+    assert_eq!(output[2], Event::Ack(19));
+    assert_eq!(decoder.malformed, 1);
+}
+
+#[test]
+fn log_backlog_is_visible_until_the_load_has_been_consumed() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("openmw.log");
+    std::fs::write(&file, "")?;
+    let mut tail = Tail::attach(&file)?;
+    let mut events = Vec::new();
+    let mut body = "unrelated log line\n".repeat(900);
+    body.push_str("[ZDORPG_MSG]{\"type\":\"GameSaveLoad\",\"id\":12}\n");
+    std::fs::write(&file, body)?;
+    assert!(!tail.poll(&file, |e| events.push(e))?);
+    assert!(events.is_empty());
+    assert!(tail.poll(&file, |e| events.push(e))?);
+    assert!(matches!(&events[..],[Event::Message(m)] if m.kind=="GameSaveLoad"));
+    Ok(())
 }

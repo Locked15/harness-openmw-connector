@@ -45,6 +45,7 @@ fn request(id: &str, query: &str, items: &[Value]) -> String {
 struct Mailbox {
     dir: tempfile::TempDir,
     adapter: Adapter,
+    memory: Memory,
 }
 
 impl Mailbox {
@@ -52,6 +53,7 @@ impl Mailbox {
         let mock = Provider::new(Profile::parse(crate::replay::PROFILE).unwrap(), false).unwrap();
         Self {
             dir: tempfile::tempdir().unwrap(),
+            memory: Memory::open(":memory:").unwrap(),
             adapter: Adapter::new(mock, en, Some(0)),
         }
     }
@@ -62,7 +64,9 @@ impl Mailbox {
         snapshot(&self.dir.path().join(file)).unwrap()
     }
     fn tick(&mut self) {
-        self.adapter.poll(self.dir.path()).unwrap();
+        self.adapter
+            .poll(self.dir.path(), &mut self.memory)
+            .unwrap();
     }
     fn ask(&mut self, id: &str, query: &str, items: &[Value]) -> (String, String) {
         self.send("request.txt", &request(id, query, items));
@@ -278,7 +282,7 @@ fn throw_feedback_and_acoustic_witness_keep_distinct_evidence() {
     ]});
     io.receipt(&report, "world.hit");
     io.tick();
-    let social = io.adapter.world.social().unwrap();
+    let social = io.adapter.world.social(&mut io.memory);
     let heard = social.observations("17-0").unwrap();
     assert_eq!(heard.len(), 1);
     assert_eq!(
@@ -330,7 +334,7 @@ fn axe_death_requires_consistent_hit_and_partial_take_is_reported() {
             data["reason"] = json!("equip_failed");
         }
         io.receipt(&data, key);
-        let social = io.adapter.world.social().unwrap();
+        let social = io.adapter.world.social(&mut io.memory);
         assert_eq!(
             social.observations("18-0").unwrap().len(),
             usize::from(key == "world.dead")
@@ -355,7 +359,7 @@ fn questions_do_not_grant_an_item_or_expose_other_witnesses() {
         ("hear", "42-0", "noise", "world.heard"),
         ("observe", "42-0", "impact", "world.saw_impact"),
     ] {
-        let mut social = io.adapter.world.social().unwrap();
+        let mut social = io.adapter.world.social(&mut io.memory);
         social
             .record(EventV1 {
                 version: Version::V1,
@@ -516,4 +520,49 @@ fn a_negated_throw_cannot_be_proposed_or_confirmed() {
         io.tick();
         assert!(!io.read("response.txt").contains("action.v1"));
     }
+}
+
+#[test]
+fn a_load_retires_confirmations_and_restores_only_that_slots_witnesses() {
+    use crate::services::social::{Content, EventV1, Sense, Version};
+    let mut io = Mailbox::new(false);
+    io.memory.save("early").unwrap();
+    io.adapter
+        .world
+        .social(&mut io.memory)
+        .record(EventV1 {
+            version: Version::V1,
+            branch: "session".into(),
+            key: "environment.8.hit".into(),
+            time_ms: 1,
+            witnesses: vec!["42-0".into()],
+            content: Content::World {
+                source: "openmw".into(),
+                fact: json!({"kind":"impact"}).to_string(),
+                sense: Sense::Sight,
+                review: None,
+            },
+        })
+        .unwrap();
+    io.memory.save("late").unwrap();
+    assert_eq!(
+        io.ask("88-1", "Что случилось?", &[]).0,
+        locale::text(false, "world.saw_impact")
+    );
+    assert!(io.ask(ID, ASK, &[axe()]).1.starts_with("proposal.v1"));
+    io.memory.load_checkpoint(Some("early")).unwrap();
+    io.adapter.reset(io.dir.path(), "h1-early").unwrap();
+    io.send("approve.txt", ID);
+    io.tick();
+    assert!(!io.read("response.txt").contains("action.v1"));
+    assert_eq!(
+        io.ask("88-2", "Что случилось?", &[]).0,
+        locale::text(false, "world.unknown")
+    );
+    io.memory.load_checkpoint(Some("late")).unwrap();
+    io.adapter.reset(io.dir.path(), "h1-late").unwrap();
+    assert_eq!(
+        io.ask("88-3", "Что случилось?", &[]).0,
+        locale::text(false, "world.saw_impact")
+    );
 }

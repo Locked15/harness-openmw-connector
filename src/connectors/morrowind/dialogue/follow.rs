@@ -243,7 +243,12 @@ mod warning_tests {
             if q.starts_with("Can I") {
                 assert!(
                     !super::super::world::World::default()
-                        .receive(&mut r, dir.path(), true)
+                        .receive(
+                            &mut r,
+                            dir.path(),
+                            true,
+                            &mut crate::memory::Memory::open(":memory:").unwrap()
+                        )
                         .unwrap()
                 );
                 assert_eq!(super::super::route::select(&r), Some(1));
