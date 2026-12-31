@@ -1,0 +1,274 @@
+-- Real PLAYER and GLOBAL scripts, deterministic engine and IPC stubs.
+package.path = 'openmw/zdorpgai/?.lua;' .. package.path
+local json = require('scripts.zdorpgai.json')
+local cell = {name = 'Tavern'}
+local player = {recordId='player', cell=cell, position={x=0,y=0,z=0}}
+local npc = {recordId='merchant', cell=cell, position={x=100,y=0,z=0}}
+local now, paused, down, active, mode, target = 0, false, false, true, nil, npc
+local audio, stopped, failSay = 0, 0, false
+local hud, messages = {}, {}
+local content, global, localScript
+local log = print
+print = function(line)
+    local body = line:match('^%[ZDORPG_MSG%](.+)')
+    if body then table.insert(messages, json.decode(body)) end
+end
+local function no() return false end
+local function noop() end
+local vec = {}
+local function vector() return vec end
+setmetatable(vec, {__add=vector, __mul=vector, __sub=vector})
+vec.inverse, vec.apply, vec.normalize = vector, vector, vector
+package.loaded['openmw.camera'] = {getPosition=vector, getViewTransform=vector}
+package.loaded['openmw.nearby'] = {castRenderingRay=function() return {hitObject=target} end}
+package.loaded['openmw.util'] = {vector3=vector, vector2=vector, color={rgb=noop}}
+package.loaded['openmw.ui'] = {
+    TYPE={}, ALIGNMENT={}, showMessage=noop,
+    screenSize=function() return {x=1280} end,
+    create=function(data)
+        local text = data.props.text
+        hud[text] = true
+        return {destroy=function() hud[text]=nil end}
+    end,
+}
+package.loaded['openmw.input'] = {
+    KEY={V=99}, isKeyPressed=function(k) assert(k == 99) return down end,
+    isAltPressed=no, isSuperPressed=no, isCtrlPressed=no,
+}
+package.loaded['openmw.interfaces'] = {UI={getMode=function() return mode end}}
+package.loaded['openmw.self'] = {object=player, isActive=function() return active end}
+package.loaded['openmw.types'] = {
+    NPC={
+        objectIsInstance=function(actor) return actor == npc end,
+        record=function() return {name='Trader'} end,
+    },
+    Actor={isDead=function(actor) return actor.dead end},
+    Player={objectIsInstance=function(actor) return actor == player end},
+}
+package.loaded['openmw.world'] = {activeActors={npc,player}}
+package.loaded['openmw.vfs'] = {open=function()
+    return {read=function() return content end,close=noop}
+end}
+package.loaded['openmw.core'] = {
+    l10n=function() return noop end,
+    getRealTime=function() return now end,
+    isWorldPaused=function() return paused end,
+    sound={
+        say=function(_, actor)
+            if failSay then error('audio unavailable') end
+            assert(actor == npc)
+            audio=audio+1
+        end,
+        stopSay=function(actor) assert(actor == npc) stopped=stopped+1 end,
+    },
+    sendGlobalEvent=function(kind,data) global.eventHandlers[kind](data) end,
+}
+function player:sendEvent(kind,data) localScript.eventHandlers[kind](data) end
+global = require('scripts.zdorpgai.global')
+localScript = require('scripts.zdorpgai.player')
+local function poll()
+    for _=1,5 do global.engineHandlers.onUpdate(0.01) end
+end
+local id = 0
+local function connect(session)
+    id = 0
+    content = 'session:' .. session .. '\n'
+    poll()
+end
+local function command(kind,data)
+    id = id+1
+    content = content .. json.encode({id=id,type=kind,data=data}) .. '\n'
+    poll()
+end
+local function frame(pressed,elapsed)
+    down = pressed
+    now = now + (elapsed or 0)
+    localScript.engineHandlers.onFrame(elapsed or 0)
+end
+local function last(kind)
+    local msg = messages[#messages]
+    assert(msg.type == kind, msg.type .. ' instead of ' .. kind)
+    return msg
+end
+
+global.engineHandlers.onPlayerAdded(player)
+connect('legacy')
+local count = #messages
+frame(false)
+frame(true)
+command('HarnessStatus',{text='Invalid'})
+assert(#messages == count and not hud.Invalid)
+command('GetCharactersWhoHear',{characterId='player'})
+assert(not last('GetCharactersWhoHear').data.characters[1].name)
+content = 'session:h1-stale\n{"id":1,"type":"HarnessStatus","data":{"text":"Old"}}\n'
+poll()
+poll()
+assert(not hud.Old)
+connect('h1-one')
+count = #messages
+frame(true) -- Already pressed at handshake.
+assert(#messages == count)
+frame(false)
+frame(true)
+local press = last('HarnessPress')
+assert(press.data.playerId=='player' and press.data.npcId=='merchant')
+count = #messages
+frame(true,0.249)
+assert(#messages == count)
+frame(true,0.001)
+last('HarnessHeld')
+frame(false)
+last('HarnessRelease')
+count = #messages
+frame(false,0.5)
+assert(#messages == count)
+command('GetCharactersWhoHear',{characterId='player'})
+assert(last('GetCharactersWhoHear').data.characters[1].name=='Trader')
+command('HarnessStatus',{text='Слушаю'})
+assert(hud['Слушаю'])
+command('HarnessStatus',{text=''})
+assert(not hud['Слушаю'])
+
+for _, block in ipairs({
+    function(v) paused=v end,
+    function(v) mode=v and 'Dialogue' or nil end,
+    function(v) active=not v end,
+    function(v) player.dead=v end,
+    function(v) player.cell=v and {} or cell end,
+}) do
+    frame(false)
+    frame(true)
+    last('HarnessPress')
+    block(true)
+    frame(true)
+    last('HarnessCancel')
+    block(false)
+    count = #messages
+    frame(true,0.5)
+    frame(false)
+    assert(#messages == count)
+end
+target=nil
+frame(true)
+assert(not last('HarnessPress').data.npcId)
+frame(false,1.3)
+last('HarnessCancel')
+
+local speech={npcId='merchant', text='Ответ', durationSec=2, mp3Name='voice_001.mp3'}
+command('HarnessSubtitle',speech)
+local receipt=last('HarnessReceipt')
+assert(receipt.responseTo==id and receipt.data.npcId=='merchant' and receipt.data.audio==false)
+assert(hud['Trader: Ответ'] and audio==0)
+command('HarnessInterrupt')
+assert(not hud['Trader: Ответ'] and stopped==0)
+count = #messages
+npc.dead = true
+command('HarnessSubtitle',speech)
+npc.dead = false
+npc.position.x=1051
+command('HarnessSubtitle',speech)
+npc.position.x=100
+assert(#messages==count and not hud['Trader: Ответ'])
+command('SayMp3File',speech)
+assert(audio==1 and last('HarnessReceipt').data.audio==true)
+command('HarnessInterrupt')
+command('HarnessInterrupt')
+assert(stopped==1 and not next(hud))
+failSay = true
+command('SayMp3File',speech)
+assert(last('HarnessReceipt').data.audio==false and hud['Trader: Ответ'])
+failSay = false
+
+frame(false)
+frame(true)
+last('HarnessPress')
+connect('h1-two')
+count = #messages
+global.eventHandlers.HarnessInput({sessionId='h1-one',kind='HarnessPress',playerId='player'})
+localScript.eventHandlers.HarnessStatus({sessionId='h1-one',text='Old'})
+frame(false)
+assert(#messages==count and not next(hud))
+local save = global.engineHandlers.onSave()
+local localSave = localScript.engineHandlers.onSave()
+connect('h1-three')
+command('SayMp3File',speech)
+assert(audio==2)
+localScript.engineHandlers.onLoad(localSave)
+global.engineHandlers.onLoad(save)
+last('GameSaveLoad')
+count = #messages
+poll()
+frame(false)
+frame(true)
+assert(audio==2 and #messages==count and not next(hud))
+connect('h1-four')
+frame(false)
+frame(true)
+last('HarnessPress')
+log('Lua push-to-talk and receipts OK')
+
+-- End-to-end test. The Rust client owns the command file; GLOBAL writes the log.
+if arg[1] == '--client' then
+    local output = assert(io.open(arg[3], 'a'))
+    print = function(line)
+        output:write('[Test] ',line,'\n')
+        output:flush()
+    end
+    npc.recordId = 'arrille'
+    target = npc
+    package.loaded['openmw.types'].NPC.record = function() return {name='Arrille'} end
+    local received = {}
+    local originalEvent = player.sendEvent
+    function player:sendEvent(kind,data)
+        if kind == 'ZdorpgShowSpeech' then table.insert(received,data.text) end
+        originalEvent(self,kind,data)
+    end
+    local function await(predicate)
+        local deadline=os.time()+8
+        repeat
+            local file=assert(io.open(arg[2],'r'))
+            content=file:read('*a')
+            file:close()
+            poll()
+            if predicate() then return end
+            os.execute('sleep 0.02')
+        until os.time()>=deadline
+        error('timeout with '..#received..' replies')
+    end
+    await(function() return content:match('^session:h1%-') end)
+    local function ask()
+        frame(false,0.01)
+        frame(true,0.01)
+        frame(true,0.26)
+        frame(false,0.01)
+    end
+    local before = audio
+    local emptySave = global.engineHandlers.onSave()
+    ask()
+    await(function() return #received==1 end)
+    assert(received[1]=='Меня зовут Аррилл.')
+    local knownSave = global.engineHandlers.onSave()
+    ask()
+    await(function() return #received==2 end)
+    assert(received[2]=='Я уже представился. Хочешь посмотреть товар?')
+    assert(audio==before+2)
+    -- Restoring an older save invalidates the session and all its memories.
+    local previous=content:match('^session:([^\n]+)')
+    localScript.engineHandlers.onLoad(localSave)
+    global.engineHandlers.onLoad(emptySave)
+    await(function() return content:match('^session:h1%-') and content:match('^session:([^\n]+)')~=previous end)
+    ask()
+    await(function() return #received==3 end)
+    assert(received[3]==received[1])
+    await(function() return not content:find('SayMp3File') end)
+    previous=content:match('^session:([^\n]+)')
+    localScript.engineHandlers.onLoad(localSave)
+    global.engineHandlers.onLoad(knownSave)
+    await(function() return content:match('^session:h1%-') and content:match('^session:([^\n]+)')~=previous end)
+    ask()
+    await(function() return #received==4 end)
+    assert(received[4]==received[2])
+    await(function() return not content:find('SayMp3File') end)
+    output:close()
+    log('Client and Lua: two turns and two save branches OK')
+end

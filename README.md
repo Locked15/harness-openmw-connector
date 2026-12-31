@@ -4,6 +4,6 @@
 
 С установленным стабильным Rust выполните `cargo run --locked -- replay`. При первой сборке Cargo загрузит зависимости. В выводе ожидайте одну команду `SayMp3File` для `demo_merchant` и `pending=0`. Озвучка заменена тишиной. Процесс завершится сам.
 
-[Документация Harness](docs/README.md) · [Происхождение кода](docs/reference/origins.md) · [GNU GPL v3](LICENSE)
+[Документация Harness](docs/README.md) · [Разговор в игре](docs/operations/voice.md) · [Происхождение кода](docs/reference/origins.md) · [GNU GPL v3](LICENSE)
 
 Основано на Zdo RPG AI Дмитрия Зганяйко. Изменения Project Harness от 31.12.2026 включают Rust-клиент, адаптацию Lua и документацию.

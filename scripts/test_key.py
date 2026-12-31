@@ -10,7 +10,7 @@ from set_key import save
 class Credentials(unittest.TestCase):
     def test_isolated_key(self):
         with TemporaryDirectory() as root:
-            directory = Path(root) / "keys"
+            directory = Path(root).resolve() / "keys"
             save(directory, "lab", "synthetic")
             with self.assertRaises(FileExistsError):
                 save(directory, "lab", "other")

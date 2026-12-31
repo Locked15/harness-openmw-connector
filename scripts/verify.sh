@@ -5,11 +5,14 @@ cargo fmt --check
 cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
 cargo run --locked --quiet -- check-profile profiles/litellm.example.toml
+cargo run --locked --quiet -- check-gateway profiles/offline.toml --mock
 temp=$(mktemp -d)
 trap 'rm -f "$temp/commands.txt"; rmdir "$temp"' EXIT
 cargo run --locked --quiet -- replay > "$temp/commands.txt"
 lua tests/lua_smoke.lua "$temp/commands.txt"
 python3 -B scripts/test_probe.py
+python3 -B scripts/test_voice.py
 python3 -B scripts/test_key.py
+python3 -B scripts/test_setup_profile.py
 python3 -B scripts/test_check_docs.py
 python3 -B scripts/check_docs.py
