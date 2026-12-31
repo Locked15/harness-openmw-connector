@@ -885,3 +885,21 @@ new file mode 100644
 +        return false;
 +    }
 +}
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -154,6 +154,13 @@
+ option(OSG_STATIC "Link static build of OpenSceneGraph into the binaries" ${_osg_static_default})
+ 
+-option(OPENMW_USE_SYSTEM_MYGUI "Use system provided mygui library" ON)
++# Harness, 2026-12-31: the 0.52 MSVC package ships MyGUI 3.4.
++# Newer OpenMW requires 3.5.4 and provides a verified FetchContent source.
++set(_harness_system_mygui ON)
++if(MSVC AND (OPENMW_VERSION_MAJOR GREATER 0 OR OPENMW_VERSION_MINOR GREATER 52))
++    set(_harness_system_mygui OFF)
++endif()
++option(OPENMW_USE_SYSTEM_MYGUI "Use system provided mygui library" ${_harness_system_mygui})
++unset(_harness_system_mygui)
+ if(OPENMW_USE_SYSTEM_MYGUI)
+     set(_mygui_static_default OFF)
+ else()
