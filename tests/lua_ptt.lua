@@ -244,6 +244,19 @@ if arg[1] == '--client' then
     end
     local before = audio
     local emptySave = global.engineHandlers.onSave()
+    if arg[4] == '--pcm-once' then
+        print('[PROBE] ready')
+        await(function() return #received==1 end)
+        assert(received[1]=='Меня зовут Аррилл.')
+        print('[PROBE] first')
+        await(function() return #received==2 end)
+        assert(received[2]=='Я уже представился. Хочешь посмотреть товар?')
+        assert(audio == before)
+        await(function() return not content:find('HarnessSubtitle') end)
+        output:close()
+        log('PCM and text with subtitles only OK')
+        return
+    end
     ask()
     await(function() return #received==1 end)
     assert(received[1]=='Меня зовут Аррилл.')

@@ -14,7 +14,7 @@ pub enum Job {
         id: String,
         name: String,
         question: String,
-        previous: Option<(String, String)>,
+        history: Vec<(String, String)>,
     },
     Speak(String),
 }
@@ -34,16 +34,22 @@ fn execute(provider: &mut Provider, job: Job, lang: &str) -> Result {
             id,
             name,
             question,
-            previous,
-        } => Output::Answer(provider.reply(
-            &id,
-            crate::dialogue::npc_name(lang == "en", &name),
-            &question,
-            previous.as_ref().map(|(q, a)| (q.as_str(), a.as_str())),
-            lang,
-        )?),
+            history,
+        } => Output::Answer(
+            provider.reply_with_history(
+                &id,
+                crate::dialogue::npc_name(lang == "en", &name),
+                &question,
+                &history
+                    .iter()
+                    .map(|(q, a)| (q.as_str(), a.as_str()))
+                    .collect::<Vec<_>>(),
+                lang,
+            )?,
+        ),
         Job::Speak(text) => match provider.speech(&text) {
             Ok(clip) => Output::Clip(Some(clip)),
+            Err(Error::SpeechDisabled) => Output::Clip(None),
             Err(e) => {
                 eprintln!("Speech unavailable ({e}), using subtitles");
                 Output::Clip(None)
@@ -96,6 +102,32 @@ mod tests {
     use crate::{providers::Profile, replay::PROFILE};
 
     #[test]
+    fn a_disabled_voice_delivers_validated_text_without_an_audio_request() {
+        let mut profile = Profile::parse(PROFILE).unwrap();
+        profile.models.voice = "disabled".into();
+        let mut provider = Provider::new(profile, false).unwrap();
+        let job = Job::Reply {
+            id: "arrille".into(),
+            name: "Arrille".into(),
+            question: "Как тебя зовут?".into(),
+            history: Vec::new(),
+        };
+        let Output::Answer(answer) = execute(&mut provider, job, "ru").unwrap() else {
+            panic!("missing subtitle");
+        };
+        assert!(answer.contains("Аррилл"));
+        assert!(matches!(
+            execute(&mut provider, Job::Speak(answer), "ru"),
+            Ok(Output::Clip(None))
+        ));
+        let Provider::Mock(mock) = provider else {
+            panic!()
+        };
+        assert_eq!(mock.requests.len(), 1);
+        assert_eq!(mock.requests[0].path, "/v1/chat/completions");
+    }
+
+    #[test]
     fn localized_display_name_does_not_change_actor_identity() {
         for (language, display, expected) in [
             ("ru", "Arrille", "Аррилл"),
@@ -114,7 +146,7 @@ mod tests {
                     id: id.into(),
                     name: display.into(),
                     question: "Hello".into(),
-                    previous: None,
+                    history: Vec::new(),
                 },
                 language,
             )

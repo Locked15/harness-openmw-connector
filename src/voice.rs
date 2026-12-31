@@ -15,7 +15,7 @@ use crate::{
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::BufRead,
+    io::{BufRead, IsTerminal, Read},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -29,6 +29,39 @@ use worker::{Candidate, Job, Output, Worker};
 
 const IPC: &str = "zdorpgai_to_mod.txt";
 const RPC_LIMIT: Duration = Duration::from_secs(5);
+
+// A diagnostic stream can prefix the normal text input with exactly one
+// bounded block of PCM. No file names or samples ever come from the game.
+fn probe_size(flags: &[String]) -> Result<Option<usize>> {
+    let mut sizes = flags.iter().filter_map(|s| s.strip_prefix("--pcm-once="));
+    let Some(value) = sizes.next() else {
+        return Ok(None);
+    };
+    if sizes.next().is_some()
+        || flags
+            .iter()
+            .any(|s| matches!(s.as_str(), "--mic" | "--mic-once" | "--allow-follow"))
+    {
+        return Err("PCM probe cannot be repeated or combined with microphone or movement".into());
+    }
+    let size = value.parse::<usize>()?;
+    if !(1..=30 * 16000).contains(&size) {
+        return Err("invalid PCM probe sample count".into());
+    }
+    Ok(Some(size))
+}
+
+fn read_probe(input: &mut impl Read, samples: usize) -> std::io::Result<Vec<i16>> {
+    let mut raw = vec![0; samples * 2];
+    input.read_exact(&mut raw)?;
+    Ok(raw
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .map(i16::from_le_bytes)
+        .collect())
+}
 
 struct Hold {
     device: Option<Capture>,
@@ -293,7 +326,7 @@ impl Client {
             id: id.clone(),
             name: name.clone(),
             question: turn.question.clone(),
-            previous: self.memory.last_turn(&id)?,
+            history: self.memory.recent_turns(&id)?,
         };
         turn.npc = id;
         turn.mark(1);
@@ -483,7 +516,7 @@ impl Client {
 pub fn run(args: &[String]) -> Result<()> {
     let [dir, log, profile, flags @ ..] = args else {
         return Err(
-            "run <mod-dir> <openmw.log> <profile.toml> [--live] [--mic|--mic-once] [--allow-follow] [--en] [--world=<name>]"
+            "run <mod-dir> <openmw.log> <profile.toml> [--live] [--mic|--mic-once|--pcm-once=N] [--allow-follow] [--en] [--world=<name>]"
                 .into(),
         );
     };
@@ -492,6 +525,7 @@ pub fn run(args: &[String]) -> Result<()> {
             f.as_str(),
             "--live" | "--mic" | "--mic-once" | "--allow-follow" | "--en"
         ) && !f.starts_with("--world=")
+            && !f.starts_with("--pcm-once=")
     }) {
         return Err("unknown run option".into());
     }
@@ -506,6 +540,10 @@ pub fn run(args: &[String]) -> Result<()> {
         return Err("rebuild with --features microphone".into());
     }
     let live = enabled("--live");
+    let sample_count = probe_size(flags)?;
+    if sample_count.is_some() && std::io::stdin().is_terminal() {
+        return Err("PCM probe expects a binary input pipe".into());
+    }
     let lang = if enabled("--en") { "en" } else { "ru" };
     let root = PathBuf::from(dir);
     let log = Path::new(log);
@@ -525,6 +563,9 @@ pub fn run(args: &[String]) -> Result<()> {
         .open(root.join(".harness.lock"))?;
     lock.try_lock()?;
     let profile = Profile::parse(&fs::read_to_string(profile)?)?;
+    if sample_count.is_some() && live && profile.models.voice != "disabled" {
+        return Err("live PCM probe requires disabled speech synthesis".into());
+    }
     let provider = Provider::new(profile, live)?;
     let mut tail = Tail::attach(log)?;
     let mut worlds = flags.iter().filter_map(|f| f.strip_prefix("--world="));
@@ -537,15 +578,32 @@ pub fn run(args: &[String]) -> Result<()> {
     let sigint = shutdown.clone();
     let stopping = shutdown.clone();
     ctrlc::set_handler(move || sigint.store(true, Ordering::Release))?;
+    enum Input {
+        Sample(Vec<i16>),
+        Text(String),
+    }
     let (sender, input) = mpsc::sync_channel(2);
     std::thread::spawn(move || {
-        for line in std::io::stdin().lock().lines().map_while(|line| line.ok()) {
+        let mut stdin = std::io::stdin().lock();
+        if let Some(size) = sample_count {
+            let Ok(pcm) = read_probe(&mut stdin, size) else {
+                let _ = sender.send(Err("Incomplete PCM probe"));
+                return;
+            };
+            if sender.send(Ok(Input::Sample(pcm))).is_err() {
+                return;
+            }
+        }
+        for line in stdin.lines().map_while(|line| line.ok()) {
             let text = line.trim();
             if text == "/quit" {
                 shutdown.store(true, Ordering::Release);
                 break;
             }
-            if !text.is_empty() && text.len() <= 2048 && sender.send(text.to_string()).is_err() {
+            if !text.is_empty()
+                && text.len() <= 2048
+                && sender.send(Ok(Input::Text(text.to_string()))).is_err()
+            {
                 break;
             }
         }
@@ -602,9 +660,17 @@ pub fn run(args: &[String]) -> Result<()> {
                 }
             }
             if let Ok(line) = input.try_recv() {
+                let line = line?;
                 if client.connected && client.player.is_some() {
                     client.cancel()?;
-                    client.begin(Instant::now(), None, line)?;
+                    match line {
+                        Input::Sample(pcm) => {
+                            client.begin(Instant::now(), Some(pcm), String::new())?
+                        }
+                        Input::Text(text) => client.begin(Instant::now(), None, text)?,
+                    }
+                } else if matches!(line, Input::Sample(_)) {
+                    return Err("PCM probe received before player handshake".into());
                 } else {
                     eprintln!("Waiting for player, input discarded");
                 }
@@ -621,4 +687,28 @@ pub fn run(args: &[String]) -> Result<()> {
     // Disable PTT in Lua and retire all pending commands even on error.
     Channel::new(&new_session()).write(&client.root.join(IPC))?;
     result
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+    #[test]
+    fn single_audio_prefix_preserves_text_and_rejects_short_reads() {
+        let mut data = &b"\x00\x80\xff\x7fhello\n"[..];
+        assert_eq!(read_probe(&mut data, 2).unwrap(), [-32768, 32767]);
+        assert_eq!(data, b"hello\n");
+        assert!(read_probe(&mut &b"abc"[..], 2).is_err());
+    }
+    #[test]
+    fn synthetic_input_is_bounded_and_exclusive() {
+        let sample = "--pcm-once=16000";
+        assert_eq!(probe_size(&[sample.into()]).unwrap(), Some(16000));
+        assert_eq!(probe_size(&[]).unwrap(), None);
+        for arg in ["--mic", "--mic-once", "--allow-follow", sample] {
+            assert!(probe_size(&[sample.into(), arg.into()]).is_err());
+        }
+        for arg in ["--pcm-once=0", "--pcm-once=480001", "--pcm-once=-1"] {
+            assert!(probe_size(&[arg.into()]).is_err());
+        }
+    }
 }

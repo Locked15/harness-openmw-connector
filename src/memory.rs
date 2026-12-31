@@ -2,6 +2,8 @@
 use rusqlite::{Connection, OptionalExtension, Result, params};
 use std::path::Path;
 
+pub(crate) const VOICE_HISTORY: usize = 6;
+
 pub struct Memory {
     db: Connection,
     epoch: u64,
@@ -100,6 +102,20 @@ impl Memory {
         }
         tx.commit()?;
         Ok(id)
+    }
+
+    /// Only confirmed exchanges in this actor's current save branch, oldest first.
+    pub(crate) fn recent_turns(&self, npc: &str) -> Result<Vec<(String, String)>> {
+        let mut stmt = self.db.prepare(
+            "SELECT body, reply FROM current_memory WHERE actor=? AND kind='turn' ORDER BY id DESC LIMIT ?",
+        )?;
+        let mut turns = stmt
+            .query_map(params![npc, VOICE_HISTORY as i64], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?
+            .collect::<Result<Vec<_>>>()?;
+        turns.reverse();
+        Ok(turns)
     }
 
     pub fn last_turn(&self, npc: &str) -> Result<Option<(String, String)>> {
@@ -213,6 +229,33 @@ mod tests {
         assert_eq!(a[0].source, "engine");
         assert_eq!(a[1].kind, "sound");
         assert_eq!(m.recall("b", 10)?, a[1..]);
+        Ok(())
+    }
+
+    #[test]
+    fn voice_context_is_chronological_bounded_and_private_to_each_branch() -> Result<()> {
+        let mut m = Memory::open(":memory:")?;
+        for i in 0..8 {
+            m.remember_turn("a", &format!("q{i}"), &format!("a{i}"))?;
+        }
+        m.save("before")?;
+        m.remember_turn("b", "private", "secret")?;
+        m.observe(&["a"], false, "a noise")?;
+        m.remember_turn("a", "future", "later")?;
+        let visible = m.recent_turns("a")?;
+        assert_eq!(visible.len(), 6);
+        assert_eq!(visible[0].0, "q3");
+        assert_eq!(visible[5].1, "later");
+        m.load_checkpoint(Some("before"))?;
+        assert!(m.recent_turns("b")?.is_empty());
+        assert_eq!(
+            m.recent_turns("a")?,
+            (2..8)
+                .map(|i| (format!("q{i}"), format!("a{i}")))
+                .collect::<Vec<_>>()
+        );
+        m.load_checkpoint(None)?;
+        assert!(m.recent_turns("a")?.is_empty());
         Ok(())
     }
 
