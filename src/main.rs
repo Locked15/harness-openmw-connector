@@ -72,6 +72,7 @@ fn main() -> replay::Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
         [cmd,file,mode,flag] if cmd=="check-speech" && mode=="--live" && flag=="--save-sample" => check_gateway(file,mode,true,true),
+        [cmd, rest @ ..] if cmd=="dialogue" => harness::dialogue::run(rest),
         [cmd, rest @ ..] if cmd=="run" => harness::voice::run(rest),
         [cmd,file,mode] if matches!(cmd.as_str(),"check-gateway"|"check-speech") && matches!(mode.as_str(),"--live"|"--mock") => check_gateway(file,mode,cmd=="check-speech",false),
         [cmd] if cmd=="replay" => replay_once(),
@@ -90,6 +91,6 @@ fn main() -> replay::Result<()> {
             println!("Transport ACK received. Mock only. t1,t2,t4,t5,t6 (us)={:?} t7=unmeasured",r.stages_us.unwrap());
             Ok(())
         }
-        _ => Err("usage: harness run <mod-dir> <log> <profile> [--live] [--mic|--mic-once] [--en] [--world=<name>] | replay | check-gateway <file> --live|--mock | check-speech <file> --live|--mock [--save-sample] | check-profile <file> | prepare <new-dir> | probe <mod-dir> <log>".into()),
+        _ => Err("usage: harness run <mod-dir> <log> <profile> [--live] [--mic|--mic-once] [--en] [--world=<name>] | dialogue <dir> <profile> [--live] [--en] [--ui=en|ru] [--limit=N] | replay | check-gateway <file> --live|--mock | check-speech <file> --live|--mock [--save-sample] | check-profile <file> | prepare <new-dir> | probe <mod-dir> <log>".into()),
     }
 }

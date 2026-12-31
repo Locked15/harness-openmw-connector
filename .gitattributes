@@ -1,0 +1,2 @@
+engine/*.patch text eol=lf whitespace=-blank-at-eol
+engine/*.inc text eol=lf

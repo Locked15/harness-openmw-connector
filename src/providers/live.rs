@@ -277,7 +277,25 @@ impl Client {
     }
 
     pub(super) fn complete(&self, body: &Value) -> Result<String, Error> {
-        let request = self.post("/v1/chat/completions").json(body);
+        self.complete_with_timeout(body, Duration::from_secs(30))
+    }
+
+    pub(crate) fn dialogue(
+        &self,
+        system: &str,
+        data: Value,
+        timeout: Duration,
+    ) -> Result<String, Error> {
+        let body = serde_json::json!({"model":self.models.chat,"stream":false,"max_tokens":240,
+            "messages":[{"role":"system","content":system},{"role":"user","content":data.to_string()}]});
+        self.complete_with_timeout(&body, timeout)
+    }
+
+    fn complete_with_timeout(&self, body: &Value, timeout: Duration) -> Result<String, Error> {
+        let request = self
+            .post("/v1/chat/completions")
+            .json(body)
+            .timeout(timeout);
         let response = self.send(request, JSON)?;
         let value: Value =
             serde_json::from_slice(&response.body).map_err(|_| Error::InvalidResponse)?;

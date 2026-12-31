@@ -18,3 +18,6 @@ python3 -B scripts/test_check_docs.py
 python3 -B scripts/check_docs.py
 python3 -B scripts/test_bench.py
 python3 -B scripts/test_play.py
+python3 -B tests/travel/test_travel.py
+lua tests/travel/simulate.lua | python3 -B scripts/check_travel.py /dev/stdin
+python3 -B tests/travel/test_travel_lab.py

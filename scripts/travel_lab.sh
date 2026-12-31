@@ -1,0 +1,143 @@
+#!/bin/sh
+# One disposable travel acceptance run in the provisioned CrossOver lab.
+set -eu
+umask 077
+usage() {
+    echo 'Usage: sh scripts/travel_lab.sh <artifact-directory> [--live <profile.toml>]' >&2
+    exit 2
+}
+repo=$(cd "$(dirname "$0")/.." && pwd -P)
+case $# in
+    1) profile="$repo/profiles/offline.toml"; live=no ;;
+    3)
+        test "$2" = --live || usage
+        profile=$(cd "$(dirname "$3")" && pwd -P)/$(basename "$3")
+        live=yes ;;
+    *) usage ;;
+esac
+test -d "$1" || usage
+artifact=$(cd "$1" && pwd -P)
+test -s "$profile" && test -x "$repo/target/debug/harness" || {
+    echo 'Missing profile or target/debug/harness' >&2
+    exit 1
+}
+
+# The Windows CI manifest has CRLF and uppercase hashes. Accept only plain
+# files directly in the artifact directory and require the test executable.
+digest=$(cd "$artifact" && python3 - <<'PY'
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+manifest = Path("SHA256SUMS")
+if manifest.is_symlink() or not manifest.is_file():
+    sys.exit("Missing SHA256SUMS")
+checks = {}
+for line in manifest.read_text(encoding="ascii").splitlines():
+    match = re.fullmatch(r"([a-fA-F0-9]{64})  ([a-zA-Z0-9][a-zA-Z0-9._-]*)", line)
+    if not match:
+        sys.exit("Invalid checksum entry")
+    value, name = match.groups()
+    path = Path(name)
+    if name in checks or path.is_symlink() or not path.is_file():
+        sys.exit("Missing, duplicate or unsafe artifact member")
+    checks[name] = value.lower()
+if "openmw-test.exe" not in checks:
+    sys.exit("Expected openmw-test.exe in SHA256SUMS")
+normalized = "".join(f"{digest}  {name}\n" for name, digest in checks.items())
+subprocess.run(["shasum", "-a", "256", "-c", "-"], text=True, input=normalized,
+               stdout=sys.stderr, check=True)
+print(checks["openmw-test.exe"])
+PY
+)
+
+root="$HOME/Applications/HarnessLab"
+cx=/Applications/CrossOver.app/Contents/SharedSupport/CrossOver
+b="$root/Bottle"
+drive="$b/drive_c"
+for path in "$root" "$b" "$drive" "$root/Temp" "$drive/OpenMW51" "$drive/GameData"; do
+    test -d "$path" && test ! -L "$path" || exit 1
+done
+test -s "$root/bottle.uuid" && test ! -L "$root/manifest.txt" || exit 1
+export TMPDIR="$root/Temp/"
+uuid=$(cat "$root/bottle.uuid")
+test -n "$uuid" && test "$("$cx/bin/cxbottle" --bottle "$b" --get-uuid)" = "$uuid" || {
+    echo 'Unexpected bottle UUID' >&2
+    exit 1
+}
+cd "$drive"
+for file in GameData/Morrowind.esm GameData/Morrowind.bsa OpenMW51/openmw.exe; do
+    test -f "$file" || { echo "Missing $file" >&2; exit 1; }
+done
+stamp=$(date +%Y%m%d-%H%M%S)
+id="Bench-travel-$stamp"
+game="Travel-$stamp"
+log="$root/Temp/$id.log"
+client_log="$root/Temp/$id-client.log"
+for path in "$id" "$game" "$log" "$client_log" OpenMW51/Harness OpenMW51/openmw-test.exe; do
+    test ! -e "$path" && test ! -L "$path" || { echo "Path already exists: $path" >&2; exit 1; }
+done
+mkdir "$id"
+printf 'Travel profile Bottle/drive_c/%s\n' "$id" >> "$root/manifest.txt"
+mkdir "$game"
+printf 'Travel runtime Bottle/drive_c/%s, SHA256 %s, logs Temp/%s.log Temp/%s-client.log\n' \
+    "$game" "$digest" "$id" "$id" >> "$root/manifest.txt"
+cp -R OpenMW51/. "$game/"
+cp "$artifact/openmw-test.exe" "$game/"
+printf '%s  %s/openmw-test.exe\n' "$digest" "$game" | shasum -a 256 -c -
+mkdir "$game/Harness" "$id/scripts"
+printf 'rewrite\n' > "$game/Harness/mode.txt"
+cp "$repo/profiles/settings.cfg" "$repo/tests/travel/harness-travel-test.omwscripts" "$id/"
+cp -R "$repo/tests/travel/scripts/harness_travel" "$id/scripts/"
+{
+    printf 'user-data="C:\\%s"\n' "$id"
+    echo 'data="../GameData"'
+    echo 'data-local="."'
+    echo 'content=Morrowind.esm'
+    echo 'fallback-archive=Morrowind.bsa'
+    echo 'content=harness-travel-test.omwscripts'
+} > "$id/openmw.cfg"
+
+client=
+stop_client() {
+    if [ -n "$client" ]; then
+        kill -INT "$client" 2>/dev/null || :
+        attempts=0
+        while kill -0 "$client" 2>/dev/null && [ "$attempts" -lt 20 ]; do
+            attempts=$((attempts+1))
+            sleep 0.1
+        done
+        if [ "$attempts" -ge 20 ]; then kill -TERM "$client" 2>/dev/null || :; fi
+        wait "$client" 2>/dev/null || :
+        client=
+    fi
+}
+trap stop_client EXIT
+trap 'exit 130' INT HUP TERM
+echo "$id"
+cd "$game"
+set -- dialogue "$PWD/Harness" "$profile"
+if [ "$live" = yes ]; then set -- "$@" --live --limit=8; fi
+"$repo/target/debug/harness" "$@" > "$client_log" 2>&1 &
+client=$!
+attempts=0
+until grep -Fq 'Dialogue ready.' "$client_log"; do
+    if ! kill -0 "$client" 2>/dev/null || [ "$attempts" -ge 100 ]; then
+        echo "Dialogue client not ready. Check $client_log" >&2
+        exit 1
+    fi
+    attempts=$((attempts+1))
+    sleep 0.1
+done
+
+export CX_GRAPHICS_BACKEND=d3dmetal GALLIUM_DRIVER=d3d12 WGL_DISABLE_ERROR_DIALOGS=1 MESA_SHADER_CACHE_DIR='C:\ShaderCache'
+unset OPENMW_DECOMPRESS_TEXTURES
+rc=0
+"$cx/bin/wine" --bottle "$b" --no-gui --dll 'opengl32=n' --workdir "C:\\$game" \
+    "C:\\$game\\openmw-test.exe" --replace config --config "C:\\$id" --no-grab \
+    --skip-menu --start 'Seyda Neen' > "$log" 2>&1 || rc=$?
+kill -0 "$client" 2>/dev/null || { echo 'Dialogue client exited early' >&2; rc=1; }
+stop_client
+python3 "$repo/scripts/check_travel.py" "$drive/$id/openmw.log"
+exit "$rc"
