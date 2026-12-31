@@ -1,6 +1,7 @@
 //! Blocking LiteLLM transport, for the voice worker only.
 use super::{
-    Error, Gateway, JSON, MP3, Models, Profile, Response, chat_payload, speech_payload, wav,
+    Advisory, Error, Gateway, JSON, MP3, Models, Profile, Response, Role, chat_payload,
+    speech_payload, wav,
 };
 use reqwest::{
     blocking::{Client as Http, RequestBuilder, multipart},
@@ -280,13 +281,17 @@ impl Client {
         self.complete_with_timeout(body, Duration::from_secs(30))
     }
 
+    pub(super) fn advise(&self, turn: &Advisory<'_>, timeout: Duration) -> Result<String, Error> {
+        self.complete_with_timeout(&turn.payload(&self.models), timeout)
+    }
+
     pub(crate) fn dialogue(
         &self,
         system: &str,
         data: Value,
         timeout: Duration,
     ) -> Result<String, Error> {
-        let body = serde_json::json!({"model":self.models.chat,"stream":false,"max_tokens":240,
+        let body = serde_json::json!({"model":self.models.for_role(Role::Character),"stream":false,"max_tokens":240,
             "messages":[{"role":"system","content":system},{"role":"user","content":data.to_string()}]});
         self.complete_with_timeout(&body, timeout)
     }

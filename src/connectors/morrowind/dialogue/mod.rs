@@ -1,6 +1,10 @@
 //! Single-snapshot IPC for the native dialogue window, independent of voice IPC.
 mod lines;
+mod locale;
+pub use locale::{npc_name, ui_text};
 mod route;
+mod social;
+mod world;
 
 use crate::{
     ipc::publish,
@@ -26,6 +30,7 @@ const INTERVAL: Duration = Duration::from_millis(20);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
+    Look,
     Ask,
     Preview,
     Click,
@@ -35,6 +40,7 @@ enum Kind {
 impl Kind {
     fn label(self) -> &'static str {
         match self {
+            Kind::Look => "look",
             Kind::Preview => "preview",
             Kind::Click => "click",
             Kind::Ask => "ask",
@@ -44,7 +50,7 @@ impl Kind {
 
     fn timeout(self) -> Duration {
         Duration::from_millis(match self {
-            Kind::Preview => 1200,
+            Kind::Look | Kind::Preview => 1200,
             Kind::Click => 2500,
             Kind::Ask | Kind::Rewrite => 5000,
         })
@@ -64,6 +70,8 @@ struct Request {
     original: String,
     context: String,
     actions: Vec<Action>,
+    state: Option<social::Snapshot>,
+    scene: Option<super::environment::Snapshot>,
 }
 
 fn valid_id(id: &str) -> bool {
@@ -96,6 +104,7 @@ impl Request {
             return None;
         }
         let kind = match lines.next()? {
+            "look" => Kind::Look,
             "ask" => Kind::Ask,
             "preview" => Kind::Preview,
             "click" => Kind::Click,
@@ -113,9 +122,27 @@ impl Request {
             return None;
         }
         let mut actions = Vec::new();
+        let mut state = None;
+        let mut scene = None;
         // Reject the whole snapshot on a bad row. Filtering would shift action indices.
         for line in lines {
             let (kind, hex) = line.split_once(' ')?;
+            if kind == "scene.v1" && scene.is_none() {
+                let current = super::environment::Snapshot::parse(line).ok()?;
+                if current.id != id {
+                    return None;
+                }
+                scene = Some(current);
+                continue;
+            }
+            if kind == "social.v1" && state.is_none() {
+                state = Some(social::Snapshot::parse(hex)?);
+                continue;
+            }
+            if kind == "equipped.v1" {
+                state.as_mut()?.equip(hex)?;
+                continue;
+            }
             if actions.len() >= 512
                 || !matches!(
                     kind,
@@ -143,6 +170,11 @@ impl Request {
                 label,
             });
         }
+        if let Some(snapshot) = &scene
+            && (kind != Kind::Ask || state.as_ref()?.actor != snapshot.target.record_id)
+        {
+            return None;
+        }
         Some(Self {
             id,
             kind,
@@ -151,6 +183,8 @@ impl Request {
             original,
             context,
             actions,
+            state,
+            scene,
         })
     }
 }
@@ -180,16 +214,30 @@ fn snapshot(path: &Path) -> io::Result<String> {
 }
 
 fn respond(dir: &Path, id: &str, index: Option<usize>, text: &str) -> io::Result<()> {
+    respond_control(dir, id, index, text, "")
+}
+
+fn respond_control(
+    dir: &Path,
+    id: &str,
+    index: Option<usize>,
+    text: &str,
+    control: &str,
+) -> io::Result<()> {
     use std::fmt::Write;
     let mut output = format!("{}\n{}\n", id, index.map_or(-1, |i| i as i32));
     for byte in text.as_bytes() {
         write!(output, "{byte:02x}").unwrap();
     }
     output.push('\n');
+    if !control.is_empty() {
+        writeln!(output, "{control}").unwrap();
+    }
     publish(&dir.join("response.txt"), output.as_bytes())
 }
 
 struct Job {
+    trust: i16,
     request: Request,
     index: Option<usize>,
     deadline: Instant,
@@ -199,8 +247,13 @@ struct Job {
 impl Job {
     fn new(request: Request, english: bool) -> Self {
         let deadline = Instant::now() + request.kind.timeout();
-        let index = route::select(&request);
+        let index = if social::intent(&request).is_some() {
+            None
+        } else {
+            route::select(&request)
+        };
         Self {
+            trust: 0,
             request,
             index,
             deadline,
@@ -235,6 +288,7 @@ struct Pending {
 }
 
 struct Adapter {
+    world: world::World,
     seen: HashSet<String>,
     pending: Option<Pending>,
     english: bool,
@@ -258,6 +312,7 @@ impl Adapter {
             }
         });
         Self {
+            world: world::World::default(),
             seen: HashSet::new(),
             pending: None,
             english,
@@ -267,6 +322,7 @@ impl Adapter {
     }
 
     fn poll(&mut self, dir: &Path) -> Result<()> {
+        self.world.poll(dir, self.english)?;
         let input = dir.join("request.txt");
         let body = snapshot(&input)?;
         let Some(id) = body.lines().next().filter(|s| valid_id(s)) else {
@@ -279,13 +335,19 @@ impl Adapter {
             }
             self.seen.insert(id.to_string());
             self.pending = None;
-            let Some(request) = Request::parse(&body) else {
+            let Some(mut request) = Request::parse(&body) else {
                 respond(dir, id, None, "")?;
                 return Ok(());
             };
+            if self.world.receive(&mut request, dir, self.english)? {
+                return Ok(());
+            }
+            let trust = self.world.observe(&request)?;
+            let mut job = Job::new(request, self.english);
+            job.trust = trust;
             self.pending = Some(Pending {
                 snapshot: body.clone(),
-                job: Arc::new(Job::new(request, self.english)),
+                job: Arc::new(job),
                 sent: false,
                 answer: None,
             });
@@ -373,11 +435,6 @@ pub fn run(args: &[String]) -> Result<()> {
     if let Some(old) = initial.lines().next().filter(|s| valid_id(s)) {
         adapter.seen.insert(old.to_owned());
     }
-    let labels: serde_json::Value = serde_json::from_str(if ui.unwrap_or(english) {
-        include_str!("../connectors/morrowind/en.json")
-    } else {
-        include_str!("../connectors/morrowind/ru.json")
-    })?;
     let mut strings = String::new();
     for key in [
         "ui.points",
@@ -387,8 +444,21 @@ pub fn run(args: &[String]) -> Result<()> {
         "ui.offline",
         "ui.question",
         "ui.prompt",
+        "ui.negotiate",
+        "ui.appearance",
+        "ui.confirm",
+        "ui.expired",
+        "ui.cancel",
+        "world_test.insult",
+        "world_test.take",
+        "world_test.throw",
+        "world_test.strike",
     ] {
-        strings.push_str(labels[key].as_str().ok_or("missing UI label")?);
+        let label = locale::text(ui.unwrap_or(english), key);
+        if label.is_empty() || label.chars().any(char::is_control) {
+            return Err("invalid UI label".into());
+        }
+        strings.push_str(label);
         strings.push('\n');
     }
     publish(&dir.join("ui.txt"), strings.as_bytes())?;
@@ -405,3 +475,6 @@ pub fn run(args: &[String]) -> Result<()> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod world_tests;

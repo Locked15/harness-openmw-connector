@@ -1,4 +1,10 @@
 // Project Harness, 2026-12-31. GPL-3.0-only. Included inside namespace MWGui.
+namespace HarnessWorld
+{
+    std::string snapshot(const std::string& id, const MWWorld::Ptr& target);
+    bool execute(const std::string& id, const std::string& verb, const std::string& uid, const MWWorld::Ptr& target);
+}
+
 namespace
 {
     std::string hexText(std::string_view input)
@@ -68,8 +74,77 @@ void DialogueWindow::initChat()
     button->eventMouseButtonClick += MyGUI::newDelegate(this, &DialogueWindow::send);
     mStyle = parent->createWidget<MyGUI::Button>("MW_Button", MyGUI::IntCoord(309, 355, 71, 26), right);
     mStyle->eventMouseButtonClick += MyGUI::newDelegate(this, &DialogueWindow::toggleStyle);
+    mApprove = parent->createWidget<MyGUI::Button>("MW_Button", MyGUI::IntCoord(15, 320, 138, 26),
+        MyGUI::Align::Left | MyGUI::Align::Bottom);
+    mReject = parent->createWidget<MyGUI::Button>("MW_Button", MyGUI::IntCoord(162, 320, 138, 26),
+        MyGUI::Align::Left | MyGUI::Align::Bottom);
+    mApprove->setCaption(mLabels[9]);
+    mReject->setCaption(mLabels[11]);
+    mApprove->eventMouseButtonClick += MyGUI::newDelegate(this, &DialogueWindow::approve);
+    mReject->eventMouseButtonClick += MyGUI::newDelegate(this, &DialogueWindow::reject);
+    resetProposal();
     mRewrite = mode == "rewrite";
     mStyle->setCaption(mRewrite ? mLabels[2] : mLabels[3]);
+}
+
+void DialogueWindow::resetProposal()
+{
+    mAccepted.clear();
+    mProposal.clear();
+    if (mApprove)
+    {
+        mApprove->setVisible(false);
+        mReject->setVisible(false);
+    }
+}
+
+void DialogueWindow::reject(MyGUI::Widget*)
+{
+    resetProposal();
+    mPending.clear();
+    mHint->setOnlyText(mLabels[10]);
+}
+
+void DialogueWindow::approve(MyGUI::Widget*)
+{
+    if (mProposal.empty() || mPending.empty() || mOptions != options() || Clock::now() - mSentAt > std::chrono::seconds(12))
+        return reject(nullptr);
+    std::ofstream out("Harness/approve.tmp", std::ios::binary | std::ios::trunc);
+    out << mPending << '\n';
+    out.close();
+    std::error_code ec;
+    if (out)
+        std::filesystem::rename("Harness/approve.tmp", "Harness/approve.txt", ec);
+    if (!out || ec)
+        return reject(nullptr);
+    mAccepted = std::move(mProposal);
+    mProposal.clear();
+    mApprove->setVisible(false);
+    mReject->setVisible(false);
+}
+
+void DialogueWindow::pollFeedback()
+{
+    if (mFeedbackId.empty())
+        return;
+    const auto now = Clock::now();
+    if (now < mFeedbackPoll)
+        return;
+    mFeedbackPoll = now + std::chrono::milliseconds(100);
+    if (now - mFeedbackStart > std::chrono::seconds(15))
+    {
+        mFeedbackId.clear();
+        return;
+    }
+    std::ifstream in("Harness/world-feedback.txt", std::ios::binary);
+    std::string id, encoded;
+    if (std::getline(in, id) && id == mFeedbackId && std::getline(in, encoded))
+    {
+        mFeedbackId.clear();
+        const auto text = plainText(encoded);
+        if (!text.empty())
+            MWBase::Environment::get().getWindowManager()->messageBox(text);
+    }
 }
 
 void DialogueWindow::toggleStyle(MyGUI::Widget*)
@@ -123,6 +198,8 @@ std::vector<DialogueWindow::Option> DialogueWindow::options()
         const auto& label = mTopicsList->getItemNameAt(i);
         if (label.empty())
             continue;
+        if (label == mLabels[7] || label == mLabels[8])
+            continue;
         std::string kind = "topic";
         for (const auto& [key, service] : services)
             if (label == gmst.find(key)->mValue.getString())
@@ -135,6 +212,7 @@ std::vector<DialogueWindow::Option> DialogueWindow::options()
 void DialogueWindow::request(std::string kind, std::string query, std::string original)
 {
     static unsigned long long serial = 0;
+    resetProposal();
     mPending.clear();
     if (kind != "preview")
         mPreviews.clear();
@@ -156,6 +234,54 @@ void DialogueWindow::request(std::string kind, std::string query, std::string or
         << hexText(query) << '\n' << hexText(original) << '\n' << hexText(context) << '\n';
     for (const auto& option : mOptions)
         out << std::get<0>(option) << ' ' << hexText(std::get<1>(option)) << '\n';
+    if (mPtr.getClass().isNpc())
+    {
+        const auto player = MWMechanics::getPlayer();
+        const auto& stats = player.getClass().getNpcStats(player);
+        const auto& other = mPtr.getClass().getNpcStats(mPtr);
+        const auto faction = mPtr.getClass().getPrimaryFaction(mPtr);
+        out << "social.v1 " << hexText(mPtr.getCellRef().getRefId().serializeText()) << ' '
+            << static_cast<int>(stats.getSkill(ESM::Skill::Speechcraft).getModified()) << ' '
+            << static_cast<int>(stats.getAttribute(ESM::Attribute::Personality).getModified()) << ' '
+            << static_cast<int>(stats.getAttribute(ESM::Attribute::Intelligence).getModified()) << ' '
+            << stats.getReputation() << ' '
+            << MWBase::Environment::get().getMechanicsManager()->getDerivedDisposition(mPtr) << ' '
+            << static_cast<int>(other.getSkill(ESM::Skill::Speechcraft).getModified()) << ' '
+            << (faction.empty() ? "-" : hexText(faction.toString())) << '\n';
+        auto& store = player.getClass().getInventoryStore(player);
+        for (int slot = 0; slot < MWWorld::InventoryStore::Slots; ++slot)
+        {
+            if (slot > 11 && ((slot != 16 && slot != 17) || stats.getDrawState() != MWMechanics::DrawState::Weapon))
+                continue;
+            const auto it = store.getSlot(slot);
+            if (it == store.end())
+                continue;
+            const MWWorld::Ptr item = *it;
+            const auto& type = item.getClass();
+            if (!type.showsInInventory(item))
+                continue;
+            int power = 0;
+            if (item.getType() == ESM::Armor::sRecordId)
+                power = item.get<ESM::Armor>()->mBase->mData.mArmor;
+            else if (item.getType() == ESM::Weapon::sRecordId)
+            {
+                const auto& data = item.get<ESM::Weapon>()->mBase->mData;
+                power = std::max({data.mChop[1], data.mSlash[1], data.mThrust[1]});
+            }
+            int condition = 100;
+            if (type.hasItemHealth(item) && type.getItemMaxHealth(item) > 0)
+                condition = static_cast<int>(std::clamp(100.0 * type.getItemHealth(item) / type.getItemMaxHealth(item), 0.0, 100.0));
+            out << "equipped.v1 " << slot << ' ' << std::max(0, type.getValue(item)) << ' '
+                << std::max(0, power) << ' ' << condition << ' '
+                << hexText(item.getCellRef().getRefId().toString()) << '\n';
+        }
+    }
+    if (kind == "ask" && mTopicsList->getEnabled())
+    {
+        const auto scene = HarnessWorld::snapshot(id, mPtr);
+        if (!scene.empty())
+            out << "scene.v1 " << hexText(scene) << '\n';
+    }
     out.close();
     std::error_code ec;
     if (out)
@@ -203,6 +329,12 @@ void DialogueWindow::finishChat(int index, const std::string& text)
 {
     mPending.clear();
     mHint->setOnlyText("");
+    if (mKind == "look")
+    {
+        if (!text.empty())
+            addMessageBox(text);
+        return;
+    }
     if (mKind == "rewrite")
     {
         if (!text.empty() && mResponseIndex < mHistoryContents.size())
@@ -272,16 +404,55 @@ void DialogueWindow::pollChat()
     }
 #ifdef HARNESS_TRAVEL_TEST
     static int stage = 0;
+    if (mPtr.getCellRef().getRefId() == ESM::RefId::stringRefId("meldor"))
+    {
+        static std::string mode;
+        if (!stage)
+            std::ifstream("Harness/world-mode.txt") >> mode;
+        if (mode == "take" || mode == "throw" || mode == "strike")
+        {
+            hover.clear();
+            static const auto opened = now;
+            if (stage == 0 && mPending.empty() && now - opened > std::chrono::milliseconds(500))
+            {
+                ++stage;
+                mChat->setOnlyText(mLabels[12]);
+                submit(mChat);
+                Log(Debug::Info) << "[WORLD_INPUT] insult=sent";
+                return;
+            }
+            if (stage == 1 && mPending.empty())
+            {
+                ++stage;
+                mChat->setOnlyText(mLabels[mode == "take" ? 13 : mode == "throw" ? 14 : 15]);
+                submit(mChat);
+                Log(Debug::Info) << "[WORLD_INPUT] action=sent";
+                return;
+            }
+            if (stage == 2 && !mProposal.empty())
+            {
+                ++stage;
+                approve(nullptr);
+                if (!mAccepted.empty())
+                    Log(Debug::Info) << "[WORLD_INPUT] confirmed=yes";
+                return;
+            }
+        }
+    }
     if (mPtr.getCellRef().getRefId() == ESM::RefId::stringRefId("darvame hleran"))
     {
-        hover = stage < 2 ? "Travel" : "";
+        hover.clear();
+        if (stage < 2)
+            for (const auto& option : options())
+                if (std::get<0>(option) == "travel" && mTopicsList->getItemWidget(std::get<1>(option)))
+                    hover = std::get<1>(option);
         if (stage == 0 && mKind == "preview" && !mPending.empty())
             ++stage;
         else if (stage == 1 && mPending.empty())
         {
             ++stage;
             for (const auto& [kind, label, id] : options())
-                if (kind == "topic" && (label == "background" || label == "Seyda Neen"))
+                if (kind == "topic" && (label == "background" || label == "Seyda Neen" || label == "my trade"))
                 {
                     toggleStyle(nullptr);
                     onSelectListItem(label, id);
@@ -294,7 +465,7 @@ void DialogueWindow::pollChat()
             if (!mRewrite)
                 toggleStyle(nullptr);
             for (const auto& [kind, label, id] : options())
-                if (kind == "topic" && (label == "background" || label == "Seyda Neen"))
+                if (kind == "topic" && (label == "background" || label == "Seyda Neen" || label == "my trade"))
                 {
                     onSelectListItem(label, id);
                     return;
@@ -334,7 +505,14 @@ void DialogueWindow::pollChat()
         }
         return;
     }
-    if (now - mSentAt > (mKind == "click" ? std::chrono::seconds(3) : std::chrono::seconds(6)))
+    if (!mProposal.empty() || !mAccepted.empty())
+    {
+        if (now - mSentAt > std::chrono::seconds(13))
+            return reject(nullptr);
+        if (!mProposal.empty())
+            return;
+    }
+    else if (now - mSentAt > (mKind == "click" ? std::chrono::seconds(3) : std::chrono::seconds(6)))
     {
         finishChat(-1, {});
         return;
@@ -346,5 +524,49 @@ void DialogueWindow::pollChat()
     std::string id, encoded;
     int index = -1;
     if (std::getline(in, id) && id == mPending && (in >> index) && in.get() == '\n' && std::getline(in, encoded))
-        finishChat(index, plainText(encoded));
+    {
+        const std::string text = plainText(encoded);
+        std::string control;
+        std::getline(in, control);
+        in.close();
+        if (control.empty() && mAccepted.empty())
+            return finishChat(index, text);
+        if (mKind != "ask" || index != -1 || mOptions != options() || !mTopicsList->getEnabled())
+            return reject(nullptr);
+        if (control == "insult.v1" && mPtr.getClass().isNpc() && mAccepted.empty())
+        {
+            const int before = mPtr.getClass().getNpcStats(mPtr).getBaseDisposition();
+            MWBase::Environment::get().getDialogueManager()->applyBarterDispositionChange(-std::clamp(before, 0, 5));
+#ifdef HARNESS_TRAVEL_TEST
+            Log(Debug::Info) << "[WORLD_INPUT] disposition=" << before << "," << mPtr.getClass().getNpcStats(mPtr).getBaseDisposition();
+#endif
+            return finishChat(-1, text);
+        }
+        std::istringstream input(control);
+        std::string tag, ticket, verb, uid, extra;
+        if (!(input >> tag >> ticket >> verb >> uid) || ticket != id || (input >> extra))
+            return reject(nullptr);
+        if (tag == "proposal.v1")
+        {
+            if (mAccepted.empty() && !text.empty())
+            {
+                mProposal = "action.v1 " + ticket + " " + verb + " " + uid;
+                addMessageBox(text);
+                mHint->setOnlyText("");
+                mApprove->setVisible(true);
+                mReject->setVisible(true);
+            }
+            return;
+        }
+        if (mAccepted.empty() || control != mAccepted)
+            return reject(nullptr);
+        resetProposal();
+        mPending.clear();
+        mFeedbackId = ticket;
+        mFeedbackStart = now;
+        if (HarnessWorld::execute(ticket, verb, uid, mPtr))
+            onByeClicked(nullptr);
+        else
+            mHint->setOnlyText(mLabels[10]);
+    }
 }

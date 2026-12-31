@@ -1,0 +1,291 @@
+//! Only player input can propose an action. A separate native confirmation authorizes it.
+use super::{Kind, Request, locale, respond_control, snapshot};
+use crate::{
+    connectors::morrowind::environment::{self, Intent, Plan, Receipt, Snapshot, Status, Verb},
+    memory::Memory,
+    replay::Result,
+    services::social::{Content, EventV1, Social, Version},
+};
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
+
+enum Decision {
+    Say(&'static str),
+    Insult,
+    Act(Verb),
+}
+
+fn classify(request: &Request) -> Option<Decision> {
+    if request.kind != Kind::Ask || request.actions.iter().any(|a| a.kind == "choice") {
+        return None;
+    }
+    let q = locale::normalize(&request.query);
+    let matches = |word: &str| locale::mentions(&q, &format!("world_intent.{word}"));
+    let bracketed = request.query.trim_start().starts_with('[');
+    let strike = matches("strike");
+    let throw = matches("throw");
+    let take = matches("take");
+    let moving = matches("move");
+    let named = locale::keys("world_noun.").any(|k| locale::mentions(&q, k));
+    if matches("question") || request.query.contains('?') {
+        return (bracketed || named && (take || moving || strike || throw))
+            .then_some(Decision::Say("world.uncertain"));
+    }
+    if locale::mentions(&q, "intent.negative") || matches("uncertain") {
+        return (bracketed || strike || throw || take || moving)
+            .then_some(Decision::Say("world.uncertain"));
+    }
+    if [strike, throw, moving].into_iter().filter(|v| *v).count() > 1 {
+        return Some(Decision::Say("world.unclear"));
+    }
+    if strike {
+        return Some(Decision::Act(Verb::Strike));
+    }
+    if throw {
+        return Some(Decision::Act(Verb::Throw));
+    }
+    if moving {
+        return Some(Decision::Act(Verb::Move));
+    }
+    if take && (named || bracketed || !locale::mentions(&q, "intent.travel")) {
+        return Some(Decision::Act(Verb::Take));
+    }
+    if matches("insult") {
+        return Some(Decision::Insult);
+    }
+    bracketed.then_some(Decision::Say("world.unclear"))
+}
+
+fn resolve(request: &Request, verb: Verb) -> std::result::Result<(Plan, String), &'static str> {
+    let q = locale::normalize(&request.query);
+    let noun = locale::keys("world_noun.")
+        .filter(|k| locale::mentions(&q, k))
+        .collect::<Vec<_>>();
+    if noun.len() > 1 {
+        return Err("world.unclear");
+    }
+    let missing = if noun.first() == Some(&"world_noun.axe") {
+        "world.missing_axe"
+    } else {
+        "world.missing"
+    };
+    let scene = request.scene.as_ref().ok_or("world.denied")?;
+    let mut candidates = scene
+        .items
+        .iter()
+        .filter(|item| {
+            let name = locale::normalize(&item.name);
+            let id = locale::normalize(&item.record_id);
+            (!name.is_empty() && format!(" {q} ").contains(&format!(" {name} ")))
+                || noun
+                    .iter()
+                    .any(|key| locale::mentions(&name, key) || locale::mentions(&id, key))
+        })
+        .collect::<Vec<_>>();
+    if candidates.len() > 1 {
+        let exact: Vec<_> = candidates
+            .iter()
+            .copied()
+            .filter(|i| {
+                !i.name.is_empty()
+                    && format!(" {q} ").contains(&format!(" {} ", locale::normalize(&i.name)))
+            })
+            .collect();
+        if exact.len() != 1 {
+            return Err("world.duplicate");
+        }
+        candidates = exact;
+    }
+    let item = candidates.first().ok_or(missing)?;
+    if item.name.contains(['#', '\n', '\r']) || item.name.trim().is_empty() {
+        return Err("world.denied");
+    }
+    let intent = Intent {
+        uid: item.uid.clone(),
+        verb,
+    };
+    let plan = environment::plan(scene, intent).map_err(|_| "world.denied")?;
+    Ok((plan, item.name.clone()))
+}
+
+struct Offer {
+    request: String,
+    started: Instant,
+    scene: Snapshot,
+    plan: Plan,
+    issued: bool,
+}
+#[derive(Default)]
+pub(super) struct World {
+    offer: Option<Offer>,
+    memory: Option<Memory>,
+    start: Option<Instant>,
+}
+
+impl World {
+    fn time(&mut self) -> u64 {
+        self.start
+            .get_or_insert_with(Instant::now)
+            .elapsed()
+            .as_millis() as u64
+    }
+    pub(super) fn social(&mut self) -> Result<Social<'_>> {
+        if self.memory.is_none() {
+            self.memory = Some(Memory::open(":memory:")?)
+        }
+        Ok(Social::new(self.memory.as_mut().unwrap(), "session"))
+    }
+
+    pub(super) fn observe(&mut self, r: &Request) -> Result<i16> {
+        let Some(state) = &r.state else { return Ok(0) };
+        if r.kind != Kind::Ask {
+            return Ok(0);
+        }
+        let actor = r
+            .scene
+            .as_ref()
+            .map(|s| &s.target.uid)
+            .unwrap_or(&state.actor);
+        let now = self.time();
+        let mut social = self.social()?;
+        let authority = locale::mentions(&locale::normalize(&r.query), "social_intent.authority")
+            .then(|| "unspecified".to_string());
+        social.record(EventV1 {
+            version: Version::V1,
+            branch: "session".into(),
+            key: r.id.clone(),
+            time_ms: now,
+            witnesses: vec![actor.clone()],
+            content: Content::Said {
+                speaker: "player".into(),
+                text: r.query.clone(),
+                authority,
+            },
+        })?;
+        Ok(social.trust(actor, "player")?)
+    }
+    pub(super) fn receive(&mut self, r: &mut Request, dir: &Path, en: bool) -> Result<bool> {
+        if self.offer.as_ref().is_some_and(|o| !o.issued) {
+            self.offer = None;
+        }
+        let Some(decision) = classify(r) else {
+            return Ok(false);
+        };
+        let line = |key| locale::text(en, key);
+        let reply =
+            |message: &str, control: &str| respond_control(dir, &r.id, None, message, control);
+        match decision {
+            Decision::Say(key) => reply(line(key), "")?,
+            Decision::Insult => reply(
+                line("world.insult"),
+                if r.state.is_some() { "insult.v1" } else { "" },
+            )?,
+            Decision::Act(verb) => {
+                if self.offer.is_some() {
+                    reply(line("world.denied"), "")?;
+                    return Ok(true);
+                }
+                match resolve(r, verb) {
+                    Err(reason) => reply(line(reason), "")?,
+                    Ok((plan, name)) => {
+                        let input = plan.call().input;
+                        let mut prompt = format!(
+                            "{} · {name}",
+                            locale::text(en, &format!("environment.{}", verb.as_str()))
+                        );
+                        if input["theft"] == true {
+                            prompt.push(' ');
+                            prompt.push_str(line("world.theft"));
+                        }
+                        if matches!(verb, Verb::Strike | Verb::Throw) {
+                            prompt.push_str(&format!(" → {}. {}", r.npc, line("world.harm")));
+                        }
+                        let request = snapshot(&dir.join("request.txt"))?;
+                        if request.lines().next() != Some(r.id.as_str()) {
+                            return Ok(true);
+                        }
+                        let scene = r.scene.take().unwrap();
+                        let control = format!(
+                            "proposal.v1 {} {} {}",
+                            r.id,
+                            verb.as_str(),
+                            input["uid"].as_str().unwrap()
+                        );
+                        reply(&prompt, &control)?;
+                        self.offer = Some(Offer {
+                            request,
+                            started: Instant::now(),
+                            scene,
+                            plan,
+                            issued: false,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+    pub(super) fn poll(&mut self, dir: &Path, en: bool) -> Result<()> {
+        let Some(offer) = &mut self.offer else {
+            return Ok(());
+        };
+        if offer.started.elapsed() >= Duration::from_secs(15) {
+            self.offer = None;
+            return Ok(());
+        }
+        if !offer.issued {
+            if snapshot(&dir.join("approve.txt"))?.trim() != offer.scene.id {
+                return Ok(());
+            }
+            if snapshot(&dir.join("request.txt"))? != offer.request {
+                self.offer = None;
+                return Ok(());
+            }
+            let mut scope = offer.plan.scope();
+            scope.approve(&offer.plan.call());
+            let command = offer.plan.issue(&offer.scene, &scope)?;
+            offer.issued = true;
+            respond_control(dir, &offer.scene.id, None, "", &command)?;
+            return Ok(());
+        }
+        let Ok(report) = Receipt::parse(&snapshot(&dir.join("world-result.txt"))?) else {
+            return Ok(());
+        };
+        if report.id != offer.scene.id {
+            return Ok(());
+        }
+        let result = offer.plan.verify(&report);
+        self.offer = None;
+        let key = match result {
+            Ok(confirmed) => {
+                let now = self.time();
+                confirmed.record(&mut self.social()?, "session", now)?;
+                println!(
+                    "world verified status={:?} theft={} damage={} killed={}",
+                    confirmed.status, confirmed.theft, confirmed.damage, confirmed.killed
+                );
+                match confirmed.status {
+                    Status::Taken if report.verb == Verb::Strike => "world.partial",
+                    Status::Taken => "world.taken",
+                    Status::Moved => "world.moved",
+                    Status::Hit if confirmed.killed => "world.dead",
+                    Status::Hit => "world.hit",
+                    Status::Miss => "world.miss",
+                    Status::Denied => "world.denied",
+                }
+            }
+            Err(crate::services::tools::Error::Denied) => "world.denied",
+            Err(_) => "world.unverified",
+        };
+        use std::fmt::Write;
+        let mut feedback = format!("{}\n", report.id);
+        for b in locale::text(en, key).as_bytes() {
+            write!(feedback, "{b:02x}").unwrap();
+        }
+        feedback.push('\n');
+        crate::ipc::publish(&dir.join("world-feedback.txt"), feedback.as_bytes())?;
+        Ok(())
+    }
+}

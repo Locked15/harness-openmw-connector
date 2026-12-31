@@ -10,4 +10,4 @@
 
 [Immersive Morrowind LLM AI](https://github.com/drzdo/immersive_morrowind_llm_ai/tree/13d91579a25d7ac2b19dce6b711eadc877a15865) — отдельная реализация для MWSE под GPL v3. [Sentient Morrowind v5.4](https://github.com/Booska9185/Sentient-Morrowind/tree/809a1fb598a5cee08a814cd0d6bbd43ca90b132d) служит ориентиром для поведения. В корне ревизии нет общей лицензии, README отдельно оговаривает авторство и запрет монетизации вклада Living Morrowind. Код, данные и ресурсы обоих ориентиров в клиент не переносились.
 
-Патч Harness от 31.12.2026 изменяет окна диалога и транспорта [OpenMW 0.51.0](https://github.com/OpenMW/openmw/tree/f4bec41444214a7903bebd178389ca22ca13f646) под GPL v3. Сборку и сопутствующие материалы описывает [Чат в диалоге OpenMW](../operations/dialogue.md).
+Патч Harness от 31.12.2026 изменяет окна диалога и транспорта, обновление мира и регистрацию удара по NPC в [OpenMW 0.51.0](https://github.com/OpenMW/openmw/tree/f4bec41444214a7903bebd178389ca22ca13f646) под GPL v3. Сборку и сопутствующие материалы описывает [Чат в диалоге OpenMW](../operations/dialogue.md).

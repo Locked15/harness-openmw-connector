@@ -1,12 +1,18 @@
 #!/bin/sh
-# One disposable travel acceptance run in the provisioned CrossOver lab.
+# One disposable dialogue acceptance run in the provisioned CrossOver lab.
 set -eu
 umask 077
 usage() {
-    echo 'Usage: sh scripts/travel_lab.sh <artifact-directory> [--live <profile.toml>]' >&2
+    echo 'Usage: sh scripts/travel_lab.sh <artifact-directory> [--live <profile.toml> | --world take|throw|strike]' >&2
     exit 2
 }
 repo=$(cd "$(dirname "$0")/.." && pwd -P)
+mode=travel
+if [ "${2:-}" = --world ]; then
+    test "$#" -eq 3 || usage
+    case "$3" in take|throw|strike) mode=$3 ;; *) usage ;; esac
+    set -- "$1"
+fi
 case $# in
     1) profile="$repo/profiles/offline.toml"; live=no ;;
     3)
@@ -88,15 +94,27 @@ cp "$artifact/openmw-test.exe" "$game/"
 printf '%s  %s/openmw-test.exe\n' "$digest" "$game" | shasum -a 256 -c -
 mkdir "$game/Harness" "$id/scripts"
 printf 'rewrite\n' > "$game/Harness/mode.txt"
-cp "$repo/profiles/settings.cfg" "$repo/tests/travel/harness-travel-test.omwscripts" "$id/"
-cp -R "$repo/tests/travel/scripts/harness_travel" "$id/scripts/"
+cp "$repo/profiles/settings.cfg" "$id/"
+if [ "$mode" = travel ]; then
+    start='Seyda Neen'
+    fixture=travel
+else
+    start='Balmora, Meldor: Armorer'
+    fixture=world
+    printf '%s\n' "$mode" > "$game/Harness/world-mode.txt"
+fi
+cp "$repo/tests/$fixture/harness-$fixture-test.omwscripts" "$id/"
+cp -R "$repo/tests/$fixture/scripts/harness_$fixture" "$id/scripts/"
+if [ "$fixture" = world ]; then
+    printf "return '%s'\n" "$mode" > "$id/scripts/harness_world/mode.lua"
+fi
 {
     printf 'user-data="C:\\%s"\n' "$id"
     echo 'data="../GameData"'
     echo 'data-local="."'
     echo 'content=Morrowind.esm'
     echo 'fallback-archive=Morrowind.bsa'
-    echo 'content=harness-travel-test.omwscripts'
+    echo "content=harness-$fixture-test.omwscripts"
 } > "$id/openmw.cfg"
 
 client=
@@ -136,8 +154,12 @@ unset OPENMW_DECOMPRESS_TEXTURES
 rc=0
 "$cx/bin/wine" --bottle "$b" --no-gui --dll 'opengl32=n' --workdir "C:\\$game" \
     "C:\\$game\\openmw-test.exe" --replace config --config "C:\\$id" --no-grab \
-    --skip-menu --start 'Seyda Neen' > "$log" 2>&1 || rc=$?
+    --skip-menu --start "$start" > "$log" 2>&1 || rc=$?
 kill -0 "$client" 2>/dev/null || { echo 'Dialogue client exited early' >&2; rc=1; }
 stop_client
-python3 "$repo/scripts/check_travel.py" "$drive/$id/openmw.log"
+if [ "$fixture" = travel ]; then
+    python3 "$repo/scripts/check_travel.py" "$drive/$id/openmw.log"
+else
+    python3 "$repo/scripts/check_world.py" "$drive/$id/openmw.log" "$mode" "$PWD/Harness/world-result.txt"
+fi
 exit "$rc"

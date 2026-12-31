@@ -1,11 +1,15 @@
 diff --git a/apps/openmw/mwgui/dialogue.cpp b/apps/openmw/mwgui/dialogue.cpp
-index 7f2ec6e..541165f 100644
+index 7f2ec6e..14cd015 100644
 --- a/apps/openmw/mwgui/dialogue.cpp
 +++ b/apps/openmw/mwgui/dialogue.cpp
-@@ -1,4 +1,10 @@
+@@ -1,4 +1,14 @@
  #include "dialogue.hpp"
  
 +#include <MyGUI_InputManager.h>
++#include <components/esm3/loadarmo.hpp>
++#include <components/esm3/loadweap.hpp>
++#include "../mwworld/inventorystore.hpp"
++#include <sstream>
 +#include <charconv>
 +#include <filesystem>
 +#include <fstream>
@@ -13,15 +17,21 @@ index 7f2ec6e..541165f 100644
 +
  #include <MyGUI_Button.h>
  #include <MyGUI_LanguageManager.h>
-@@ -343,4 +349,5 @@ namespace MWGui
+@@ -343,4 +353,5 @@ namespace MWGui
          getWidget(mScrollBar, "VScroll");
  
 +        initChat();
          mScrollBar->eventScrollChangePosition += MyGUI::newDelegate(this, &DialogueWindow::onScrollbarMoved);
          mHistory->eventMouseWheel += MyGUI::newDelegate(this, &DialogueWindow::onMouseWheel);
-@@ -429,4 +436,13 @@ namespace MWGui
+@@ -429,4 +440,19 @@ namespace MWGui
          const std::string& sRepair = gmst.find("sRepair")->mValue.getString();
  
++        if (mChat && (topic == mLabels[7] || topic == mLabels[8]))
++        {
++            request("ask", topic);
++            addMessageBox("> " + topic);
++            return;
++        }
 +        if (mChat && !mDispatch)
 +        {
 +            for (const auto& [kind, label, index] : options())
@@ -33,16 +43,17 @@ index 7f2ec6e..541165f 100644
 +        }
          if (topic != sPersuasion && topic != sCompanionShare && topic != sBarter && topic != sSpells && topic != sTravel
              && topic != sSpellMakingMenuTitle && topic != sEnchanting && topic != sServiceTrainingTitle
-@@ -434,5 +450,5 @@ namespace MWGui
+@@ -434,5 +460,5 @@ namespace MWGui
          {
              onTopicActivated(topic);
 -            if (mGoodbyeButton->getEnabled())
 +            if (!mChat && mGoodbyeButton->getEnabled())
                  MWBase::Environment::get().getWindowManager()->setKeyFocusWidget(mGoodbyeButton);
          }
-@@ -489,4 +505,12 @@ namespace MWGui
+@@ -489,4 +515,13 @@ namespace MWGui
          }
  
++        resetProposal();
 +        mPending.clear();
 +        mHover.clear();
 +        mPreviews.clear();
@@ -53,7 +64,7 @@ index 7f2ec6e..541165f 100644
 +        }
          mPtr = actor;
          mGoodbye = false;
-@@ -506,4 +530,7 @@ namespace MWGui
+@@ -506,4 +541,7 @@ namespace MWGui
          MWBase::Environment::get().getWindowManager()->setKeyFocusWidget(mGoodbyeButton);
  
 +        if (mChat && !Settings::gui().mControllerMenus)
@@ -61,14 +72,32 @@ index 7f2ec6e..541165f 100644
 +
          setTitle(mPtr.getClass().getName(mPtr));
  
-@@ -551,4 +578,6 @@ namespace MWGui
+@@ -521,4 +559,6 @@ namespace MWGui
+         updateDisposition();
+         restock();
++        if (mChat && mPtr.getClass().isNpc() && !mGoodbye)
++            request("look", mLabels[8]);
+     }
+ 
+@@ -551,4 +591,6 @@ namespace MWGui
              return;
          // Reset history
 +        mPending.clear();
 +        mVariants.clear();
          mHistoryContents.clear();
      }
-@@ -748,6 +777,9 @@ namespace MWGui
+@@ -620,4 +662,10 @@ namespace MWGui
+             mTopicsList->addItem(gmst.find("sCompanionShare")->mValue.getString());
+ 
++        if (mChat && mPtr.getClass().isNpc())
++        {
++            if (travel || (services & ESM::NPC::AllItems))
++                mTopicsList->addItem(mLabels[7]);
++            mTopicsList->addItem(mLabels[8]);
++        }
+         if (mTopicsList->getItemCount() > 0)
+             mTopicsList->addSeparator();
+@@ -748,6 +796,9 @@ namespace MWGui
              return;
  
 -        MWBase::Environment::get().getDialogueManager()->keywordSelected(topicId, mCallback.get());
@@ -79,7 +108,7 @@ index 7f2ec6e..541165f 100644
 +        afterTopic(label, previous);
      }
  
-@@ -759,6 +791,12 @@ namespace MWGui
+@@ -759,6 +810,12 @@ namespace MWGui
              return;
          }
 +        const size_t previous = mHistoryContents.size();
@@ -92,7 +121,7 @@ index 7f2ec6e..541165f 100644
 +        afterTopic(label, previous);
      }
  
-@@ -836,6 +874,10 @@ namespace MWGui
+@@ -836,6 +893,10 @@ namespace MWGui
              || mGoodbye != MWBase::Environment::get().getDialogueManager()->isGoodbye())
              updateHistory();
 +        if (mChat && MWBase::Environment::get().getWindowManager()->getMode() == GM_Dialogue)
@@ -104,7 +133,7 @@ index 7f2ec6e..541165f 100644
      void DialogueWindow::updateTopicFormat()
      {
 diff --git a/apps/openmw/mwgui/dialogue.hpp b/apps/openmw/mwgui/dialogue.hpp
-index beeb87b..2004475 100644
+index beeb87b..ebba220 100644
 --- a/apps/openmw/mwgui/dialogue.hpp
 +++ b/apps/openmw/mwgui/dialogue.hpp
 @@ -3,4 +3,7 @@
@@ -115,7 +144,13 @@ index beeb87b..2004475 100644
 +#include <MyGUI_EditBox.h>
  
  #include "referenceinterface.hpp"
-@@ -226,4 +229,30 @@ namespace MWGui
+@@ -140,4 +143,5 @@ namespace MWGui
+     public:
+         DialogueWindow();
++        void pollFeedback();
+ 
+         void onTradeComplete();
+@@ -226,4 +230,37 @@ namespace MWGui
  
          void updateTopicFormat();
 +
@@ -125,8 +160,15 @@ index beeb87b..2004475 100644
 +        MyGUI::EditBox* mChat = nullptr;
 +        MyGUI::EditBox* mHint = nullptr;
 +        MyGUI::Button* mStyle = nullptr;
-+        std::string mLabels[7];
++        std::string mLabels[16];
 +        std::unordered_map<std::string, std::string> mPreviews;
++        MyGUI::Button* mApprove = nullptr;
++        MyGUI::Button* mReject = nullptr;
++        std::string mProposal, mAccepted, mFeedbackId;
++        Clock::time_point mFeedbackStart{}, mFeedbackPoll{};
++        void approve(MyGUI::Widget*);
++        void reject(MyGUI::Widget*);
++        void resetProposal();
 +        bool mRewrite = false;
 +        bool mDispatch = false;
 +        std::string mPending, mKind, mHover, mQuery;
@@ -147,10 +189,10 @@ index beeb87b..2004475 100644
      };
  }
 diff --git a/apps/openmw/mwgui/travelwindow.cpp b/apps/openmw/mwgui/travelwindow.cpp
-index c97d392..b65a133 100644
+index c97d392..e093bce 100644
 --- a/apps/openmw/mwgui/travelwindow.cpp
 +++ b/apps/openmw/mwgui/travelwindow.cpp
-@@ -173,4 +173,31 @@ namespace MWGui
+@@ -173,4 +173,30 @@ namespace MWGui
      }
  
 +    // Project Harness, 2026-12-31. Only the separate acceptance executable drives input.
@@ -158,13 +200,12 @@ index c97d392..b65a133 100644
 +    {
 +        WindowBase::onFrame(dt);
 +#ifdef HARNESS_TRAVEL_TEST
-+        static float elapsed = 0;
++        static int frames = 0;
 +        static bool selected = false;
 +        if (selected || mPtr.isEmpty() || mPtr.getCellRef().getRefId() != ESM::RefId::stringRefId("darvame hleran")
 +            || MWBase::Environment::get().getWindowManager()->getMode() != GM_Travel)
 +            return;
-+        elapsed += dt;
-+        if (elapsed < 1.f)
++        if (++frames < 45)
 +            return;
 +        for (auto* button : mDestinationButtons)
 +        {
@@ -192,3 +233,14 @@ index f917b25..67c5f51 100644
 +        void onFrame(float dt) override;
  
          void setPtr(const MWWorld::Ptr& actor) override;
+diff --git a/apps/openmw/mwgui/windowmanagerimp.cpp b/apps/openmw/mwgui/windowmanagerimp.cpp
+index 5c90de5..c918a96 100644
+--- a/apps/openmw/mwgui/windowmanagerimp.cpp
++++ b/apps/openmw/mwgui/windowmanagerimp.cpp
+@@ -1000,4 +1000,6 @@ namespace MWGui
+             = MWBase::Environment::get().getStateManager()->getState() != MWBase::StateManager::State_NoGame;
+ 
++        if (gameRunning && mDialogueWindow)
++            mDialogueWindow->pollFeedback();
+         if (gameRunning)
+             updateMap();

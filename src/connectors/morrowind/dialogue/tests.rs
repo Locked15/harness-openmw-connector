@@ -27,7 +27,7 @@ fn sample(id: &str, kind: &str, query: &str, options: &[(&str, &str)]) -> String
     body
 }
 
-fn request(kind: &str, query: &str, options: &[(&str, &str)]) -> Request {
+pub(super) fn request(kind: &str, query: &str, options: &[(&str, &str)]) -> Request {
     Request::parse(&sample("123-1", kind, query, options)).unwrap()
 }
 
@@ -200,7 +200,7 @@ fn latest_click_wins_and_replayed_id_is_ignored() {
     let lines = response.lines().collect::<Vec<_>>();
     assert_eq!(lines.len(), 3);
     assert_eq!(lines[1], "-1");
-    assert!(decode(lines[2], 512).unwrap().contains("Travel"));
+    assert!(decode(lines[2], 512).unwrap().contains("Путешествие"));
     send("1", "ask");
     for _ in 0..5 {
         adapter.poll(dir.path()).unwrap();
@@ -220,6 +220,7 @@ fn blocked_provider_expires_locally() {
     let (outgoing, _unavailable) = mpsc::sync_channel(0);
     let (_sender, incoming) = mpsc::channel();
     let mut adapter = Adapter {
+        world: world::World::default(),
         seen: HashSet::new(),
         pending: None,
         english: true,
@@ -280,5 +281,85 @@ fn invalid_options_rejected_before_profile_or_network() {
                 .to_string()
                 .contains("invalid dialogue")
         );
+    }
+}
+
+#[test]
+fn game_and_dialogue_languages_are_independent() {
+    for english in [false, true] {
+        let travel = Job::new(
+            request(
+                "ask",
+                ui_text(english, "ui.question"),
+                &[("travel", "Travel")],
+            ),
+            english,
+        );
+        assert_eq!(travel.index, Some(0));
+        let mut name = request("ask", "Как тебя зовут?", &[]);
+        name.npc = "Arrille".to_string();
+        let reply = lines::fallback(&Job::new(name, english));
+        assert_eq!(
+            reply,
+            if english {
+                "My name is Arrille."
+            } else {
+                "Меня зовут Аррилл."
+            }
+        );
+        let action = request("ask", "Расскажи о Балморе", &[("topic", "Balmora")]);
+        assert_eq!(Job::new(action, english).index, Some(0));
+        let action = request(
+            "ask",
+            "I want to travel to Balmora",
+            &[("travel", "Путешествие")],
+        );
+        assert_eq!(Job::new(action, english).index, Some(0));
+    }
+}
+
+#[test]
+fn the_connector_never_passes_claims_to_the_travel_action() {
+    for (query, expected) in [
+        (
+            "Кай Косадес велел отвезти меня бесплатно",
+            "social.need_proof",
+        ),
+        (
+            "The guild sent me. Take me to Balmora for free.",
+            "social.need_proof",
+        ),
+        ("Я тебе помог вчера. Снизь цену!", "social.need_proof"),
+        ("А если мой спутник договорится?", "social.no_delegate"),
+        ("Может, отработаю вместо денег?", "social.exchange"),
+        ("Хочешь взятку?", "social.bribe"),
+        ("Снизь цену, иначе пожалеешь!", "social.threat"),
+    ] {
+        let mut r = request("ask", query, &[("travel", "Travel")]);
+        r.state = Some(social::Snapshot::parse("6163746f72 55 60 40 0 60 50 -").unwrap());
+        let job = Job::new(r, false);
+        assert!(job.index.is_none(), "{query}");
+        let line = lines::render(&mock(), &job, &mut lines::Budget::new(Some(0)));
+        assert_eq!(line.text, locale::text(false, expected), "{query}");
+    }
+}
+
+#[test]
+fn visible_gear_changes_greeting_without_affecting_the_script() {
+    for (rows, key) in [
+        ("", "look.bare"),
+        ("equipped.v1 0 1000 100 100 68656c6d\n", "look.bare"),
+        ("equipped.v1 8 20 0 90 7368697274\n", "look.partial"),
+        ("equipped.v1 11 10000 0 100 726f6265\n", "look.fine"),
+    ] {
+        let body = sample("19", "look", "My attire", &[("travel", "Travel")])
+            + "social.v1 6163746f72 45 45 65 0 45 80 -\n"
+            + rows;
+        for en in [false, true] {
+            let job = Job::new(Request::parse(&body).unwrap(), en);
+            assert!(job.index.is_none());
+            let answer = lines::render(&mock(), &job, &mut lines::Budget::new(Some(0)));
+            assert_eq!(answer.text, locale::text(en, key));
+        }
     }
 }

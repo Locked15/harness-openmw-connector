@@ -1,5 +1,7 @@
 pub mod audio;
-pub mod dialogue;
+pub mod connectors;
+pub mod services;
+pub use connectors::morrowind::dialogue;
 pub mod director;
 pub mod ipc;
 pub mod memory;
