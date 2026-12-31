@@ -26,15 +26,24 @@ def configure(name):
     for key, label in [
         ("chat", "Модель диалога"), ("target", "Модель выбора NPC"),
         ("summary", "Модель сводки"), ("stt", "Распознавание"),
-        ("tts", "Синтез речи"), ("voice", "ID голоса"), ("embed", "Поиск (можно пропустить)")
+        ("tts", "Модель синтеза (можно пропустить)"), ("voice", "ID голоса (можно пропустить)"), ("embed", "Поиск (можно пропустить)")
     ]:
         default = roles.get("chat") if key in ("target", "summary") else None
         value = input(label + (" [как для диалога]" if default else "") + " > ").strip() or default
         if value:
             roles[key] = value
+    speech = False
+    if "tts" in roles and "voice" in roles and roles["voice"] != "disabled":
+        answer = input("Озвучивать ответы NPC? [да/нет, по умолчанию да] > ").strip().lower()
+        if answer not in ("", "да", "нет", "yes", "no", "y", "n"):
+            sys.exit("Укажите да или нет.")
+        speech = answer in ("", "да", "yes", "y")
+    roles.setdefault("tts", "disabled")
+    roles.setdefault("voice", "disabled")
     lines = ['mode = "litellm"', '', '[gateway]', 'origin = ' + json.dumps(origin),
              f'key_file = "~/.config/project-harness/keys/{name}"', '', '[models]']
     lines.extend(f'{k} = {json.dumps(v, ensure_ascii=False)}' for k, v in roles.items())
+    lines.append("speech_enabled = " + json.dumps(speech))
     home = Path.home()
     keys = home / ".config/project-harness/keys"
     if any(p.is_symlink() for p in (keys, keys.parent, keys.parent.parent)):

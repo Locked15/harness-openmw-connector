@@ -35,7 +35,33 @@ package.loaded['openmw.input'] = {
     KEY={V=99}, isKeyPressed=function(k) assert(k == 99) return down end,
     isAltPressed=no, isSuperPressed=no, isCtrlPressed=no,
 }
-package.loaded['openmw.interfaces'] = {UI={getMode=function() return mode end}}
+local page, group, changed, speechEnabled
+package.loaded['openmw.interfaces'] = {
+    UI={getMode=function() return mode end},
+    Settings={
+        registerPage=function(spec) page=spec end,
+        registerGroup=function(spec) group=spec end,
+    },
+}
+require('scripts.zdorpgai.settings')
+assert(page.key=='Harness' and group.page==page.key and group.permanentStorage==true)
+local option = group.settings[1]
+assert(group.key=='SettingsHarnessVoice' and option.key=='speechEnabled')
+assert(option.renderer=='checkbox' and option.default==true)
+package.loaded['openmw.async'] = {callback=function(_, fn) return fn end}
+package.loaded['openmw.storage'] = {
+    playerSection=function(name)
+        assert(name==group.key)
+        return {
+            get=function(_,key) assert(key==option.key) return speechEnabled end,
+            subscribe=function(_,fn) changed=fn end,
+        }
+    end,
+}
+local function setSpeech(value)
+    speechEnabled = value
+    changed(group.key, value ~= nil and option.key or nil)
+end
 package.loaded['openmw.self'] = {object=player, isActive=function() return active end}
 package.loaded['openmw.types'] = {
     NPC={
@@ -94,6 +120,8 @@ end
 global.engineHandlers.onPlayerAdded(player)
 connect('legacy')
 local count = #messages
+setSpeech(false)
+setSpeech(nil)
 frame(false)
 frame(true)
 command('HarnessStatus',{text='Invalid'})
@@ -105,6 +133,8 @@ poll()
 poll()
 assert(not hud.Old)
 connect('h1-one')
+local setting = last('HarnessSpeechSetting').data
+assert(setting.enabled==true and setting.sessionId=='h1-one' and setting.player==nil)
 count = #messages
 frame(true) -- Already pressed at handshake.
 assert(#messages == count)
@@ -205,6 +235,47 @@ connect('h1-four')
 frame(false)
 frame(true)
 last('HarnessPress')
+frame(false)
+
+-- Only the active player in this session may change speech. The voice
+-- command can already be in flight when the checkbox is switched off.
+command('SayMp3File',speech)
+assert(audio==3 and stopped==1 and hud['Trader: '])
+count = #messages
+local receive = global.eventHandlers.HarnessSpeechSetting
+receive(nil)
+receive({sessionId='h1-one', player=player, playerId='player', enabled=false})
+receive({sessionId='h1-four', player=npc, playerId='player', enabled=false})
+receive({sessionId='h1-four', player=player, playerId='merchant', enabled=false})
+receive({sessionId='h1-four', player=player, playerId='player', enabled='false'})
+changed(group.key,'other')
+assert(#messages==count and stopped==1)
+setSpeech(false)
+assert(stopped==2 and hud['Trader: Ответ'] and last('HarnessSpeechSetting').data.enabled==false)
+count = #messages
+setSpeech(false)
+setSpeech('false')
+setSpeech(false)
+assert(#messages==count and stopped==2)
+localScript.eventHandlers.ZdorpgShowSpeech({
+    sessionId='h1-four', npcName='Trader', text='Queued', animate=true, durationSec=2,
+})
+assert(hud['Trader: Queued'])
+command('SayMp3File',speech)
+assert(audio==3 and last('HarnessReceipt').data.audio==false and hud['Trader: Ответ'])
+connect('h1-five')
+setting = last('HarnessSpeechSetting').data
+assert(setting.sessionId=='h1-five' and setting.enabled==false)
+command('SayMp3File',speech)
+assert(audio==3 and stopped==2 and hud['Trader: Ответ'])
+setSpeech(nil) -- Reset to the default. Do not replay old text.
+assert(last('HarnessSpeechSetting').data.enabled==true and audio==3)
+command('SayMp3File',speech)
+assert(audio==4 and last('HarnessReceipt').data.audio==true)
+frame(false,2.1)
+setSpeech(false)
+assert(stopped==2)
+setSpeech(true)
 log('Lua push-to-talk and receipts OK')
 
 -- End-to-end test. The Rust client owns the command file; GLOBAL writes the log.

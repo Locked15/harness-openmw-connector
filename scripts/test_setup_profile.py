@@ -11,7 +11,7 @@ class Setup(unittest.TestCase):
     def test_wizard(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
-            args = ["https://example.invalid", "chat", "", "", "whisper", "fish", "local", ""]
+            args = ["https://example.invalid", "chat", "", "", "whisper", "fish", "local", "", "нет"]
             real_run = subprocess.run
             def validate(cmd, **kwargs):
                 return real_run(cmd, capture_output=True)
@@ -26,6 +26,8 @@ class Setup(unittest.TestCase):
             config = (root / ".local/test.toml").read_text()
             self.assertNotIn("synthetic-key", config)
             self.assertIn('target = "chat"', config)
+            self.assertIn('speech_enabled = false', config)
+            self.assertIn('voice = "local"', config)
             self.assertEqual((root / ".config/project-harness/keys/test").read_text(), "synthetic-key")
 
 

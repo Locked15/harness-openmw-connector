@@ -14,4 +14,5 @@ summary = "summarizer"
 stt = "transcription"
 tts = "speech"
 voice = "voice-id"
+speech_enabled = true
 embed = "lore"

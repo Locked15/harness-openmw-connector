@@ -25,18 +25,22 @@ local currentSessionId = nil
 local harnessSession = nil
 local checkpoint = nil
 local snapshot, follower
-local speaking, speechEnds
+local speaking, speechEnds, speechEnabled
 local inputHeld = false
 
 local function isHarness(id)
     return type(id) == 'string' and id:sub(1, 3) == 'h1-'
 end
 
-local function interrupt()
+local function stopVoice()
     if speaking and core.getRealTime() < speechEnds then
         pcall(core.sound.stopSay, speaking)
     end
     speaking, speechEnds = nil, nil
+end
+
+local function interrupt()
+    stopVoice()
     if playerObject and harnessSession then
         playerObject:sendEvent('HarnessInterrupt', {sessionId = harnessSession})
     end
@@ -56,6 +60,15 @@ end
 
 local function respond(msgType, responseTo, data)
     modMsgCounter = ipc.sendMessage(msgType, data, responseTo, modMsgCounter)
+end
+
+local function onSpeechSetting(data)
+    if not harnessSession or type(data) ~= 'table' or data.sessionId ~= harnessSession
+        or not playerObject or data.player ~= playerObject or data.playerId ~= playerObject.recordId
+        or type(data.enabled) ~= 'boolean' or data.enabled == speechEnabled then return end
+    speechEnabled = data.enabled
+    if not speechEnabled then stopVoice() end
+    publish('HarnessSpeechSetting', {enabled = speechEnabled, sessionId = currentSessionId})
 end
 
 -------------------------------------------------------------------------------
@@ -140,7 +153,8 @@ local function handleSpeech(msg)
     local a, b = npc.position, playerObject.position
     if (a.x-b.x)^2 + (a.y-b.y)^2 + (a.z-b.z)^2 >= (15*70)^2 then return end
     local okSay = false
-    if withAudio then
+    -- Older player scripts never publish this preference and retain audio.
+    if withAudio and speechEnabled ~= false then
         okSay = pcall(core.sound.say, 'Sound/zdorpgai_mp3/' .. data.mp3Name, npc, '')
         if okSay and harnessSession then
             speaking, speechEnds = npc, core.getRealTime() + data.durationSec
@@ -551,6 +565,7 @@ local function onUpdate(dt)
         clearFollower()
         if harnessSession then interrupt() end
         harnessSession = isHarness(sessionId) and sessionId or nil
+        speechEnabled = nil
         inputHeld = false
         print('[ZDORPG] Session changed: ' .. tostring(currentSessionId) .. ' -> ' .. tostring(sessionId))
         currentSessionId = sessionId
@@ -666,6 +681,7 @@ local function onLoad(data)
     snapshot, follower = nil, nil
     checkpoint = data and data.checkpoint or nil
     harnessSession, inputHeld = nil, false
+    speechEnabled = nil
     speaking, speechEnds = nil, nil
     playerObject = nil
     if data then
@@ -708,6 +724,7 @@ return {
     eventHandlers = {
         ZdorpgTargetChanged = onTargetChanged,
         HarnessInput = onInput,
+        HarnessSpeechSetting = onSpeechSetting,
         HarnessMovement = onMovement,
         HarnessAvailability = onAvailability,
     },
