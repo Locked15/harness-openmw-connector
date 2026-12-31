@@ -85,11 +85,33 @@ profile = Path.cwd().parent / args[args.index("--config") + 1][3:]
 """)
 
     def launch(self, *args, **env):
-        simulated = subprocess.check_output(["lua", str(REPO / "tests/travel/simulate.lua")], text=True)
+        scenario = args[1] if len(args) == 2 and args[0] == "--travel" else "success"
+        simulated = subprocess.check_output(["lua", str(REPO / "tests/travel/simulate.lua"), scenario], text=True)
         return subprocess.run(
             ["sh", str(self.script), str(self.artifact), *args],
             cwd=self.home, env=dict(os.environ, HOME=str(self.home), SIMULATION=simulated, **env),
             capture_output=True, text=True, timeout=15)
+
+    def check_route(self, case):
+        result = self.launch("--travel", case)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        game, = self.drive.glob("Travel-*")
+        scene, = self.drive.glob("Bench-travel-*")
+        self.assertEqual((game / "Harness/travel-test.txt").read_text().strip(), case)
+        self.assertEqual((scene / "scripts/harness_travel/mode.lua").read_text().strip(), f"return '{case}'")
+        self.assertNotIn("--live", json.loads((game / "client.args").read_text()))
+        self.assertTrue((game / "stopped").is_file())
+        return result.stdout
+
+    def test_cancel_and_reopen(self):
+        self.assertIn("1000 - 24 = 976", self.check_route("cancel"))
+
+    def test_no_funds(self):
+        self.assertIn("Balmora disabled", self.check_route("poor"))
+
+    def test_no_implicit_travel(self):
+        self.assertNotEqual(self.launch("--travel", "unexpected").returncode, 0)
+        self.assertFalse(list(self.drive.glob("Bench-travel-*")))
 
     def test_isolation(self):
         result = self.launch()

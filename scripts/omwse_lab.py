@@ -73,7 +73,11 @@ def launch(args):
     if args.inspect:
         config = config.replace('content=harness-omwse.omwscripts\n','')
         scripts = scene/'Client/scripts/harness_omwse'
-        shutil.copyfile(plain(ROOT/'tests/travel/scripts/harness_travel/setup.lua'),scripts/'setup.lua')
+        travel = ROOT/'tests/travel/scripts/harness_travel'
+        shutil.copyfile(plain(travel/'setup.lua'),scripts/'setup.lua')
+        support = scripts.parent/'harness_travel'
+        support.mkdir()
+        shutil.copyfile(plain(travel/'mode.lua'),support/'mode.lua')
         shutil.copyfile(plain(ROOT/'tests/omwse/darvame.lua'),scripts/'darvame.lua')
         (scene/'test.omwscripts').write_text('GLOBAL: scripts/harness_omwse/setup.lua\nPLAYER: scripts/harness_omwse/darvame.lua\n')
         config += 'content=test.omwscripts\n'

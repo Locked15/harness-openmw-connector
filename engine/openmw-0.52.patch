@@ -1126,7 +1126,14 @@ diff --git a/apps/openmw/mwgui/tradewindow.hpp b/apps/openmw/mwgui/tradewindow.h
 diff --git a/apps/openmw/mwgui/travelwindow.cpp b/apps/openmw/mwgui/travelwindow.cpp
 --- a/apps/openmw/mwgui/travelwindow.cpp
 +++ b/apps/openmw/mwgui/travelwindow.cpp
-@@ -173,4 +173,30 @@
+@@ -1,3 +1,6 @@
+ #include "travelwindow.hpp"
++#ifdef HARNESS_TRAVEL_TEST
++#include <fstream>
++#endif
+ 
+ #include <MyGUI_Button.h>
+@@ -173,4 +176,70 @@
      }
  
 +    // Project Harness, 2026-12-31. Only the separate acceptance executable drives input.
@@ -1134,24 +1141,64 @@ diff --git a/apps/openmw/mwgui/travelwindow.cpp b/apps/openmw/mwgui/travelwindow
 +    {
 +        WindowBase::onFrame(dt);
 +#ifdef HARNESS_TRAVEL_TEST
++        // Do not infer consent from the executable name or a nonempty wallet.
++        static const std::string scenario = [] {
++            std::ifstream input("Harness/travel-test.txt");
++            std::string value;
++            std::getline(input, value);
++            return value;
++        }();
 +        static int frames = 0;
-+        static bool selected = false;
-+        if (selected || mPtr.isEmpty() || mPtr.getCellRef().getRefId() != ESM::RefId::stringRefId("darvame hleran")
++        static bool cancelled = false;
++        static bool finished = false;
++        if (finished || (scenario != "travel" && scenario != "cancel" && scenario != "poor")
++            || mPtr.isEmpty() || mPtr.getCellRef().getRefId() != ESM::RefId::stringRefId("darvame hleran")
 +            || MWBase::Environment::get().getWindowManager()->getMode() != GM_Travel)
 +            return;
 +        if (++frames < 45)
 +            return;
-+        for (auto* button : mDestinationButtons)
++        frames = 0;
++        MyGUI::Button* route = nullptr;
++        // mDestinationButtons excludes unaffordable destinations. Read the actual
++        // list, including disabled buttons, and never invoke a disabled route.
++        for (size_t i = 0; i < mDestinationsView->getChildCount(); ++i)
 +        {
-+            if (button->getEnabled() && button->getUserString("Destination") == "Balmora")
++            auto* item = mDestinationsView->getChildAt(i)->castType<MyGUI::Button>(false);
++            if (!item || item->getUserString("Destination") != "Balmora")
++                continue;
++            if (route)
 +            {
-+                selected = true;
-+                Log(Debug::Info) << "[HARNESS_TRAVEL] destination=Balmora";
-+                Log(Debug::Info) << "[HARNESS_TRAVEL] price=" << button->getUserString("price");
-+                onTravelButtonClick(button);
++                finished = true;
++                Log(Debug::Info) << "[HARNESS_TRAVEL] error=ambiguous_button";
 +                return;
 +            }
++            route = item;
 +        }
++        if (!route || route->getUserString("interior") != "n" || !route->getInheritedVisible()
++            || route->getInheritedEnabled() != (scenario != "poor"))
++        {
++            finished = true;
++            Log(Debug::Info) << "[HARNESS_TRAVEL] error=unexpected_availability";
++            return;
++        }
++        const std::string price(route->getUserString("price"));
++        if (!cancelled && scenario != "travel")
++        {
++            if (!mCancelButton->getInheritedVisible() || !mCancelButton->getInheritedEnabled())
++                return;
++            cancelled = true;
++            finished = scenario == "poor";
++            Log(Debug::Info) << "[HARNESS_TRAVEL] offer destination=Balmora price=" << price
++                             << " enabled=" << (route->getInheritedEnabled() ? 1 : 0);
++            mCancelButton->eventMouseButtonClick(mCancelButton);
++            if (scenario == "cancel" && MWBase::Environment::get().getWindowManager()->getMode() == GM_Dialogue)
++                std::ofstream("Harness/returned.txt") << "cancelled";
++            return;
++        }
++        finished = true;
++        Log(Debug::Info) << "[HARNESS_TRAVEL] destination=Balmora";
++        Log(Debug::Info) << "[HARNESS_TRAVEL] price=" << price;
++        route->eventMouseButtonClick(route);
 +#endif
 +    }
 +

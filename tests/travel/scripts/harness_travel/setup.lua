@@ -3,6 +3,8 @@ local core = require('openmw.core')
 local types = require('openmw.types')
 local world = require('openmw.world')
 local util = require('openmw.util')
+local scenario = require('scripts.harness_travel.mode')
+local grant = scenario == 'poor' and 0 or 1000
 
 local started, player, carrier, initialGold
 local function fail(reason)
@@ -45,17 +47,29 @@ local function setup()
         if not destination then return fail('no_route') end
         local inventory = types.Actor.inventory(player)
         initialGold = inventory:countOf('gold_001')
+        if scenario ~= 'travel' and initialGold ~= 0 then return fail('initial_gold') end
         print(string.format('[HARNESS_TRAVEL] route npc=darvame_hleran destination=Balmora x=%.3f y=%.3f z=%.3f initial=%d',
             destination.x, destination.y, destination.z, initialGold))
         -- This is the only scene setup. No movement or payments after this.
-        world.createObject('gold_001', 1000):moveInto(inventory)
+        if grant > 0 then world.createObject('gold_001', grant):moveInto(inventory) end
         player:teleport(carrier.cell, carrier.position + util.vector3(0, -96, 8), {onGround=true})
         return
     end
     if now - started < 4 or core.isWorldPaused() then return end
     if not carrier:isValid() or player.cell ~= carrier.cell then return fail('lost_carrier') end
+    if scenario ~= 'travel' then
+        -- Recheck after teleport, once the new exterior cells have loaded.
+        local found = false
+        for _, actor in ipairs(world.activeActors) do
+            if actor.recordId == 'darvame hleran' and actor.enabled and not types.Actor.isDead(actor) then
+                if found or actor ~= carrier then return fail('ambiguous_carrier') end
+                found = true
+            end
+        end
+        if not found then return fail('lost_carrier') end
+    end
     local gold = types.Actor.inventory(player):countOf('gold_001')
-    if gold ~= initialGold + 1000 then return fail('setup_gold') end
+    if gold ~= initialGold + grant then return fail('setup_gold') end
     started = nil
     player:sendEvent('HarnessTravelOpen', {carrier=carrier})
 end

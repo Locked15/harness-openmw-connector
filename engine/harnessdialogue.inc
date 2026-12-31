@@ -687,6 +687,22 @@ void DialogueWindow::pollChat()
                 Log(Debug::Info) << "[HARNESS_TRAVEL] question=sent";
             return;
         }
+        else if (stage == 6 && mPending.empty() && std::filesystem::is_regular_file("Harness/returned.txt"))
+        {
+            static const auto returnedAt = now;
+            if (now - returnedAt < std::chrono::milliseconds(900))
+                return;
+            ++stage;
+            std::string reason;
+            std::ifstream receipt("Harness/returned.txt");
+            if (!std::getline(receipt, reason) || reason != "cancelled")
+                return;
+            mChat->setOnlyText(mLabels[5]);
+            submit(mChat);
+            if (!mPending.empty())
+                Log(Debug::Info) << "[HARNESS_TRAVEL] retry=sent";
+            return;
+        }
     }
 #endif
     if (hover != mHover)
