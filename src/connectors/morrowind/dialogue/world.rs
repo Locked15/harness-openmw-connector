@@ -14,6 +14,8 @@ use std::{
 enum Decision {
     Say(&'static str),
     Insult,
+    Recall,
+    Locate,
     Act(Verb),
 }
 
@@ -29,6 +31,12 @@ fn classify(request: &Request) -> Option<Decision> {
     let take = matches("take");
     let moving = matches("move");
     let named = locale::keys("world_noun.").any(|k| locale::mentions(&q, k));
+    if locale::mentions(&q, "world_query.seen") {
+        return Some(Decision::Recall);
+    }
+    if named && locale::mentions(&q, "world_query.where") {
+        return Some(Decision::Locate);
+    }
     if matches("question") || request.query.contains('?') {
         return (bracketed || named && (take || moving || strike || throw))
             .then_some(Decision::Say("world.uncertain"));
@@ -58,7 +66,7 @@ fn classify(request: &Request) -> Option<Decision> {
     bracketed.then_some(Decision::Say("world.unclear"))
 }
 
-fn resolve(request: &Request, verb: Verb) -> std::result::Result<(Plan, String), &'static str> {
+fn locate(request: &Request) -> std::result::Result<&environment::Item, &'static str> {
     let q = locale::normalize(&request.query);
     let noun = locale::keys("world_noun.")
         .filter(|k| locale::mentions(&q, k))
@@ -102,6 +110,12 @@ fn resolve(request: &Request, verb: Verb) -> std::result::Result<(Plan, String),
     if item.name.contains(['#', '\n', '\r']) || item.name.trim().is_empty() {
         return Err("world.denied");
     }
+    Ok(*item)
+}
+
+fn resolve(request: &Request, verb: Verb) -> std::result::Result<(Plan, String), &'static str> {
+    let item = locate(request)?;
+    let scene = request.scene.as_ref().ok_or("world.denied")?;
     let intent = Intent {
         uid: item.uid.clone(),
         verb,
@@ -166,6 +180,41 @@ impl World {
         })?;
         Ok(social.trust(actor, "player")?)
     }
+    fn recall(&mut self, r: &Request) -> Result<&'static str> {
+        use crate::services::social::Perception;
+        let Some(scene) = r.scene.as_ref() else {
+            return Ok("world.unknown");
+        };
+        let observations = self.social()?.observations(&scene.target.uid)?;
+        let mut incident = None;
+        let mut answer = "world.unknown";
+        for o in observations.iter().rev() {
+            if !matches!(o.perception, Perception::Direct { .. }) {
+                continue;
+            }
+            let Content::World { source, fact, .. } = &o.content else {
+                continue;
+            };
+            if source != "openmw" || !o.event.key.starts_with("environment.") {
+                continue;
+            }
+            let Some((id, _)) = o.event.key.rsplit_once('.') else {
+                continue;
+            };
+            if *incident.get_or_insert(id) != id {
+                break;
+            }
+            let fact: serde_json::Value = serde_json::from_str(fact)?;
+            match fact["kind"].as_str() {
+                Some("impact") => return Ok("world.saw_impact"),
+                Some("item_handled") => answer = "world.saw_handling",
+                Some("noise") if answer == "world.unknown" => answer = "world.heard",
+                _ => {}
+            }
+        }
+        Ok(answer)
+    }
+
     pub(super) fn receive(&mut self, r: &mut Request, dir: &Path, en: bool) -> Result<bool> {
         if self.offer.as_ref().is_some_and(|o| !o.issued) {
             self.offer = None;
@@ -177,6 +226,24 @@ impl World {
         let reply =
             |message: &str, control: &str| respond_control(dir, &r.id, None, message, control);
         match decision {
+            Decision::Recall => reply(line(self.recall(r)?), "")?,
+            Decision::Locate => {
+                let key = match locate(r) {
+                    Ok(item)
+                        if !item.owner.is_empty()
+                            && r.scene.as_ref().is_some_and(|s| {
+                                s.target.record_id.eq_ignore_ascii_case(&item.owner)
+                            }) =>
+                    {
+                        "world.owned"
+                    }
+                    Ok(item) if !item.allowed => "world.other_owner",
+                    Ok(_) => "world.nearby",
+                    Err("world.duplicate") => "world.duplicate",
+                    Err(_) => "world.not_visible",
+                };
+                reply(line(key), "")?
+            }
             Decision::Say(key) => reply(line(key), "")?,
             Decision::Insult => reply(
                 line("world.insult"),

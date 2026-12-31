@@ -337,3 +337,51 @@ fn axe_death_requires_consistent_hit_and_partial_take_is_reported() {
         );
     }
 }
+
+#[test]
+fn questions_do_not_grant_an_item_or_expose_other_witnesses() {
+    let mut io = Mailbox::new(false);
+    for (id, q, expect) in [
+        ("201", "Чей это топор?", "world.owned"),
+        ("202", "Что случилось?", "world.unknown"),
+    ] {
+        let (text, control) = io.ask(id, q, &[axe()]);
+        assert!(control.is_empty());
+        assert_eq!(text, locale::text(false, expect));
+    }
+    use crate::services::social::{Content, EventV1, Sense, Version};
+    for (key, npc, kind, answer) in [
+        ("other", "18-0", "impact", "world.unknown"),
+        ("hear", "42-0", "noise", "world.heard"),
+        ("observe", "42-0", "impact", "world.saw_impact"),
+    ] {
+        let mut social = io.adapter.world.social().unwrap();
+        social
+            .record(EventV1 {
+                version: Version::V1,
+                branch: "session".into(),
+                key: format!("environment.{key}.fact"),
+                time_ms: 1,
+                witnesses: vec![npc.into()],
+                content: Content::World {
+                    source: "openmw".into(),
+                    fact: json!({"kind":kind}).to_string(),
+                    sense: if kind == "noise" {
+                        Sense::Sound
+                    } else {
+                        Sense::Sight
+                    },
+                    review: None,
+                },
+            })
+            .unwrap();
+        let id = match key {
+            "other" => "203",
+            "hear" => "204",
+            _ => "205",
+        };
+        let (text, control) = io.ask(id, "Кто первым ударил кузнеца?", &[]);
+        assert!(control.is_empty());
+        assert_eq!(text, locale::text(false, answer));
+    }
+}

@@ -155,5 +155,15 @@
   "world_test.insult": "You idiot!",
   "world_test.strike": "I grab the iron war axe and strike the smith.",
   "world_test.throw": "I throw the cup at the smith.",
-  "world_test.take": "I steal the iron war axe."
+  "world_test.take": "I steal the iron war axe.",
+  "world_query.seen": ["what happened", "what did you see", "who struck", "who hit", "who attacked", "what did you hear", "who stole"],
+  "world_query.where": ["where is", "where can i find", "is there a", "is there an", "whose"],
+  "world.unknown": "I know nothing of it, outlander.",
+  "world.heard": "I heard a noise. I could not tell who made it.",
+  "world.saw_impact": "I saw the blow land. I cannot tell you who started it.",
+  "world.saw_handling": "I saw you pick something up. That is all I can swear to.",
+  "world.nearby": "There it is, within reach.",
+  "world.owned": "That belongs to me. Leave it alone.",
+  "world.other_owner": "It belongs to someone else. Best leave it be.",
+  "world.not_visible": "I cannot see it from here."
 }
