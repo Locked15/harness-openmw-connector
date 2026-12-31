@@ -105,7 +105,7 @@ std::vector<DialogueWindow::Option> DialogueWindow::options()
     std::vector<Option> result;
     if (mGoodbye)
         return result;
-    const auto* manager = MWBase::Environment::get().getDialogueManager();
+    const auto manager = MWBase::Environment::get().getDialogueManager();
     if (manager->isInChoice())
     {
         for (const auto& choice : manager->getChoices())
