@@ -73,6 +73,20 @@ group('Speech', {'speech_enabled','stt','tts','voice','embed'}, {speech_enabled=
 local function get(key) return sections[key]:get(key) end
 local function bit(key) return get(key) == true and '1' or '0' end
 local function hex(c) return string.format('%02x', c:byte()) end
+local speaker = storage.playerSection('ProjectHarnessSpeaker')
+speaker:setLifeTime(storage.LIFE_TIME.GameSession)
+local function speakerFields()
+    local data = speaker:getCopy('current')
+    if type(data) ~= 'table' then return '', '0' end
+    local route = data.balmora == true and '1' or '0'
+    local values = {}
+    for _, key in ipairs({'speech','personality','reputation','disposition'}) do
+        local n = data[key]
+        if type(n) ~= 'number' or n%1 ~= 0 or n < -32768 or n > 32767 then return '', route end
+        values[#values+1] = string.format('%d', n)
+    end
+    return table.concat(values, ','), route
+end
 local root, last
 local function publish()
     local language = core.l10n('ProjectHarness')('languageCode')
@@ -84,6 +98,7 @@ local function publish()
     for _, key in ipairs({'speech_enabled','rewrite','ai_drafts'}) do
         fields[#fields+1] = bit(key)
     end
+    fields[17], fields[18] = speakerFields()
     local name = 'OMWSE_Dialogue_v1_' .. bit('enabled') .. bit('hover') .. bit('draft')
         .. '_' .. table.concat(fields, '|'):gsub('.', hex)
     if last == name then return end
@@ -94,6 +109,7 @@ local function publish()
 end
 
 local dirty, elapsed = true, 0
+speaker:subscribe(async:callback(function() dirty = true end))
 for _, section in ipairs(groups) do
     section:subscribe(async:callback(function() dirty = true end))
 end

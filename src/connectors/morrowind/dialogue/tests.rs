@@ -642,3 +642,23 @@ fn menu_language_governs_previews_and_accepts_explicit_foreign_speech() {
         assert!(language::accepts(english, &text), "{id} {text}");
     }
 }
+
+#[test]
+fn direct_insult_can_offer_persuasion_but_cannot_select_taunt() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut memory = Memory::open(":memory:").unwrap();
+    let mut adapter = Adapter::new(mock(), false, None);
+    adapter.library = true;
+    for (id, query, expected) in [
+        ("81", "Ты дурак!", "0"),
+        ("82", "Он сказал «Ты дурак!»", "-1"),
+        ("83", "Ты дурак?", "-1"),
+        ("84", "[Ты дурак!]", "-1"),
+        ("85", "You fool!", "0"),
+    ] {
+        let body = sample(id, "ask", query, &[("persuasion", "Persuasion")]);
+        publish(&dir.path().join("request.txt"), body.as_bytes()).unwrap();
+        let reply = wait_for_response(&mut adapter, &mut memory, dir.path(), id);
+        assert_eq!(reply.lines().nth(1), Some(expected));
+    }
+}

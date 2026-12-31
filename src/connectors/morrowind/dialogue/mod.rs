@@ -328,6 +328,7 @@ fn respond_control(
 }
 
 struct Job {
+    style: Option<[i16; 4]>,
     options: Option<Settings>,
     history: Vec<(String, String)>,
     trust: i16,
@@ -346,6 +347,7 @@ impl Job {
             route::select(&request)
         };
         Self {
+            style: None,
             options: None,
             history: Vec::new(),
             trust: 0,
@@ -585,6 +587,33 @@ impl Adapter {
                 game_english
             };
             let mut job = Job::new(request, english);
+            if let Some(prefs) = &options {
+                job.style = prefs.style;
+                if prefs.balmora && matches!(job.request.kind, Kind::Preview | Kind::Click) {
+                    job.request.destination = Some("Balmora".into());
+                }
+            }
+            if self.library
+                && job.index.is_none()
+                && job.request.kind == Kind::Ask
+                && !job.request.query.contains(['?', '？', '[', ']'])
+                && !route::quoted(&job.request.query)
+                && locale::terms("world_intent.insult")
+                    .any(|phrase| phrase == locale::normalize(&job.request.query))
+            {
+                // Offer the vanilla menu. Only the player may press Taunt.
+                let mut row = job
+                    .request
+                    .actions
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, a)| a.kind == "persuasion");
+                if let Some((i, _)) = row.next()
+                    && row.next().is_none()
+                {
+                    job.index = Some(i);
+                }
+            }
             job.options = options;
             job.trust = trust;
             if matches!(job.request.kind, Kind::Ask | Kind::Rewrite)

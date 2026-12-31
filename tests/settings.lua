@@ -4,7 +4,9 @@ local sections, registered, root, locale = {}, {}, nil, 'en'
 local function playerSection(id)
     sections[id] = sections[id] or {
         data={},
+        setLifeTime=function(s,v) assert(v=='session'); s.lifetime=v end,
         get=function(s,k) return s.data[k] end,
+        getCopy=function(s,k) return s.data[k] end,
         subscribe=function(s,f) s.callback=f end,
         set=function(s,k,v) s.data[k]=v; s.callback() end,
     }
@@ -29,7 +31,7 @@ local settings = {
         end
     end,
 }
-package.loaded['openmw.storage'] = {playerSection=playerSection}
+package.loaded['openmw.storage'] = {playerSection=playerSection,LIFE_TIME={GameSession='session'}}
 package.loaded['openmw.interfaces'] = {Settings=settings, MWUI={templates={}}}
 package.loaded['openmw.async'] = {callback=function(_,f) return f end}
 package.loaded['openmw.core'] = {l10n=function(name)
@@ -54,10 +56,10 @@ end
 local frame=load()
 local function check(bits, fields)
     local prefix, hex=root.name:match('^OMWSE_Dialogue_v1_([01]+)_([0-9a-f]+)$')
-    assert(bits==prefix and #fields==16)
+    assert(bits==prefix and #fields==18)
     assert(hex:gsub('..',function(s) return string.char(tonumber(s,16)) end)==table.concat(fields,'|'))
 end
-local values={'auto','','en','','','','','','','','','','','0','0','1'}
+local values={'auto','','en','','','','','','','','','','','0','0','1','','0'}
 check('111',values)
 assert(not registered.language)
 for _, lang in ipairs({'en','ru'}) do
@@ -97,5 +99,51 @@ check('000',values)
 registered.chat:set('chat','bad|override')
 values[4]=''
 frame(.02)
+check('000',values)
+local player, cell, mode = {}, {}
+local npc={cell=cell,enabled=true,isValid=function() return true end}
+local ui={getMode=function() return mode end, modes={'Dialogue','Travel'}}
+package.loaded['openmw.interfaces'].UI=ui
+package.loaded['openmw.self']={object=player,cell=cell}
+local speech=57.8
+local dest={cellId='Esm3ExteriorCell:-3:-3'}
+local types={
+    NPC={
+        objectIsInstance=function(o) return o==npc end,
+        record=function() return {travelDestinations={dest}} end,
+        getDisposition=function(o,p) assert(o==npc and p==player); return 42 end,
+        stats={skills={speechcraft=function(p) assert(p==player); return {modified=speech} end},
+            reputation=function() return {current=-3} end},
+    },
+    Actor={isDead=function() return false end,stats={attributes={
+        personality=function() return {modified=61} end}}},
+}
+package.loaded['openmw.types']=types
+local script=dofile(path..'scripts/project_harness/speaker.lua')
+local function change(new,arg,stats,route)
+    local old=mode
+    mode=new
+    script.eventHandlers.UiModeChanged{oldMode=old,newMode=new,arg=arg}
+    values[17],values[18]=stats,route
+    frame(.01)
+    check('000',values)
+end
+assert(sections.ProjectHarnessSpeaker.lifetime=='session')
+change('Dialogue',npc,'57,61,-3,42','1')
+change('Travel',npc,'','0')
+speech=63
+change('Dialogue',nil,'63,61,-3,42','1')
+change(nil,nil,'','0')
+dest.cellId='Balmora'
+types.NPC.getDisposition=nil
+types.NPC.stats.reputation=nil
+change('Dialogue',npc,'63,61,0,50','0')
+speech=nil
+change('Dialogue',npc,'','0')
+speech=9
+change('Dialogue',npc,'9,61,0,50','0')
+script.engineHandlers.onLoad()
+values[17]=''
+frame(.01)
 check('000',values)
 print('Project Harness settings passed')

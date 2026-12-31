@@ -11,6 +11,8 @@ use std::{
 
 #[derive(Clone, Eq, PartialEq)]
 pub(super) struct Settings {
+    pub(super) style: Option<[i16; 4]>,
+    pub(super) balmora: bool,
     offline: bool,
     alias: String,
     pub(super) english: bool,
@@ -63,7 +65,27 @@ impl Settings {
         if !s.is_ascii() || s.len() > 2700 {
             return None;
         }
-        let fields: [&str; 16] = s.split('|').collect::<Vec<_>>().try_into().ok()?;
+        let fields: Vec<_> = s.split('|').collect();
+        let (style, balmora) = match fields.as_slice() {
+            [base @ .., stats, route] if base.len() == 16 => {
+                let style = if stats.is_empty() {
+                    None
+                } else {
+                    Some(
+                        stats
+                            .split(',')
+                            .map(str::parse::<i16>)
+                            .collect::<std::result::Result<Vec<_>, _>>()
+                            .ok()?
+                            .try_into()
+                            .ok()?,
+                    )
+                };
+                (style, flag(route, false)?)
+            }
+            _ if fields.len() == 16 => (None, false),
+            _ => return None,
+        };
         let alias = fields[1];
         if alias.len() > 96
             || !identifier(alias)
@@ -77,6 +99,8 @@ impl Settings {
             return None;
         }
         Some(Self {
+            style,
+            balmora,
             offline: match fields[0] {
                 "auto" => false,
                 "offline" => true,

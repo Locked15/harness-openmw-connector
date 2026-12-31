@@ -1,1 +1,2 @@
 MENU: scripts/project_harness/settings.lua
+PLAYER: scripts/project_harness/speaker.lua

@@ -20,14 +20,22 @@ fn selected(job: &Job) -> Option<usize> {
 
 // Keep raw player stats and the NPC's disposition out of the model input.
 fn courteous(job: &Job) -> bool {
-    job.request.state.as_ref().is_some_and(|s| {
-        let stat = |n: i16| n.clamp(0, 100);
-        let style = 3 * stat(s.player.speech)
-            + stat(s.player.personality)
-            + stat(s.disposition)
-            + s.player.reputation.clamp(-50, 50);
-        style >= 300
-    })
+    job.style
+        .or_else(|| {
+            job.request.state.as_ref().map(|s| {
+                [
+                    s.player.speech,
+                    s.player.personality,
+                    s.player.reputation,
+                    s.disposition,
+                ]
+            })
+        })
+        .is_some_and(|[speech, personality, reputation, disposition]| {
+            let stat = |n: i16| n.clamp(0, 100);
+            3 * stat(speech) + stat(personality) + stat(disposition) + reputation.clamp(-50, 50)
+                >= 300
+        })
 }
 
 fn balmora(job: &Job) -> bool {
@@ -65,6 +73,13 @@ fn round_trip(job: &Job, index: usize, text: &str) -> bool {
     social::intent(&ask).is_none() && route::select(&ask) == Some(index)
 }
 
+fn services_topic(job: &Job, index: usize) -> bool {
+    let action = &job.request.actions[index];
+    action.kind == "topic"
+        && locale::terms("topic.services")
+            .any(|alias| locale::normalize(alias) == locale::normalize(&action.label))
+}
+
 fn compose(job: &Job, index: usize) -> String {
     let request = &job.request;
     let action = &request.actions[index];
@@ -73,6 +88,15 @@ fn compose(job: &Job, index: usize) -> String {
     let line = |key| locale::text(job.english, key);
     match action.kind.as_str() {
         "choice" => return action.label.clone(),
+        "topic" if services_topic(job, index) => {
+            return line(match (high, click) {
+                (false, false) => "draft.services.low",
+                (false, true) => "draft.services.alt_low",
+                (true, false) => "draft.services.high",
+                (true, true) => "draft.services.alt_high",
+            })
+            .to_owned();
+        }
         "travel" if balmora(job) => {
             return line(match (high, click) {
                 (false, false) => "draft.travel.low",
@@ -111,16 +135,15 @@ pub(super) fn local(job: &Job) -> Answer {
     let Some(index) = selected(job) else {
         return unavailable();
     };
-    let label = &job.request.actions[index].label;
-    for text in [compose(job, index), format!("{label}?"), label.to_owned()] {
-        if round_trip(job, index, &text) {
-            return Answer {
-                text,
-                source: "player_local",
-            };
+    let text = compose(job, index);
+    if round_trip(job, index, &text) {
+        Answer {
+            text,
+            source: "player_local",
         }
+    } else {
+        unavailable()
     }
-    unavailable()
 }
 
 fn generated(job: &Job, index: usize, text: &str) -> bool {
@@ -128,7 +151,13 @@ fn generated(job: &Job, index: usize, text: &str) -> bool {
         return false;
     };
     let words = locale::normalize(question);
-    if question.contains(['?', '!', '"', ':', '«', '»'])
+    let label = &job.request.actions[index].label;
+    if [label.as_str(), locale::label(job.english, label)]
+        .iter()
+        .any(|name| locale::normalize(name) == words)
+        || (services_topic(job, index)
+            && locale::terms("topic.services").any(|alias| locale::normalize(alias) == words))
+        || question.contains(['?', '!', '"', ':', '«', '»'])
         || question.chars().any(char::is_numeric)
         || [
             "draft.npc_voice",
@@ -166,6 +195,10 @@ fn prompt(job: &Job, index: usize) -> (&'static str, serde_json::Value) {
     let localized = |key| locale::text(job.english, key);
     let system = localized(if destination.is_some() {
         "draft.prompt_travel"
+    } else if services_topic(job, index) {
+        "draft.prompt_services"
+    } else if action.kind == "topic" {
+        "draft.prompt_topic"
     } else {
         "draft.prompt"
     });
@@ -266,7 +299,7 @@ mod tests {
             }
             let high = travel("click", en, 95, Some("Балмора"));
             let (system, topic) = prompt(&high, 0);
-            assert_eq!(system, locale::text(en, "draft.prompt"));
+            assert_eq!(system, locale::text(en, "draft.prompt_topic"));
             assert!(topic["destination"].is_null());
             assert!(topic["request_phrase"].is_null());
             assert!(prompt(&travel("click", en, 95, Some("Other")), 1).1["destination"].is_null());
@@ -341,7 +374,7 @@ mod tests {
                     let answer = local(&job);
                     assert!(
                         round_trip(&job, i, &answer.text),
-                        "{label} => {}",
+                        "{label} en={english} => {}",
                         answer.text
                     );
                     assert!(job.index.is_none());
@@ -368,5 +401,37 @@ mod tests {
             let job = Job::new(request("preview", "Travel", &options), false);
             assert!(local(&job).text.is_empty());
         }
+    }
+
+    #[test]
+    fn services_is_a_topic_not_an_order() {
+        let options = [
+            ("topic", "Services"),
+            ("barter", "Barter"),
+            ("travel", "Travel"),
+        ];
+        for en in [true, false] {
+            let mut lines = std::collections::BTreeSet::new();
+            for kind in ["preview", "click"] {
+                for skill in [5, 95] {
+                    let mut job = Job::new(request(kind, "Services", &options), en);
+                    job.style = Some([skill, 50, 0, 50]);
+                    let text = local(&job).text;
+                    assert!(job.index.is_none());
+                    assert!(generated(&job, 0, &text), "{text}");
+                    assert!(lines.insert(text));
+                    assert_eq!(prompt(&job, 0).0, locale::text(en, "draft.prompt_services"));
+                    for bad in ["Services?", "Услуги?", "What do you have to sell?"] {
+                        assert!(!generated(&job, 0, bad));
+                    }
+                }
+            }
+        }
+        let conflict = [("topic", "Travel"), ("topic", "Travel")];
+        assert!(
+            local(&Job::new(request("click", "Travel", &conflict), true))
+                .text
+                .is_empty()
+        );
     }
 }
