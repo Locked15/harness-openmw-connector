@@ -12,7 +12,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: openmw-world-windows-${{ github.event.pull_request.number || github.ref }}
+  group: openmw-windows-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -46,14 +46,12 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           if ((git rev-parse HEAD) -ne $env:OPENMW_REVISION) { throw 'Unexpected OpenMW revision' }
           git apply --index "$env:GITHUB_WORKSPACE/engine/openmw-0.51.patch"
-          git apply --index "$env:GITHUB_WORKSPACE/engine/environment.patch"
-          Copy-Item ../engine/harnessdialogue.inc, ../engine/harnessworld.inc apps/openmw/mwgui/
-          git add -f apps/openmw/mwgui/harnessworld.inc
+          Copy-Item ../engine/harnessdialogue.inc apps/openmw/mwgui/
           git add -f apps/openmw/mwgui/harnessdialogue.inc
           New-Item -ItemType Directory ../artifact
           $tree = git write-tree
           git archive --format=zip --prefix=openmw/ --output=../artifact/openmw-source.zip $tree
-          Copy-Item ../engine/environment.patch, LICENSE, AUTHORS.md, ../engine/openmw-0.51.patch, ../.github/workflows/openmw.yml ../artifact
+          Copy-Item LICENSE, AUTHORS.md, ../engine/openmw-0.51.patch, ../.github/workflows/openmw.yml ../artifact
 
       - name: Fetch and verify official MSVC 2022 dependencies
         run: |
@@ -93,9 +91,6 @@ jobs:
             -DBUILD_MWINIIMPORTER=OFF -DBUILD_ESSIMPORTER=OFF -DBUILD_BSATOOL=OFF `
             -DBUILD_ESMTOOL=OFF -DBUILD_NIFTEST=OFF -DBUILD_NAVMESHTOOL=OFF -DBUILD_BULLETOBJECTTOOL=OFF
 
-      - name: Check changed translation units first
-        run: |
-          cmake --build build --parallel 4 --target apps/openmw/CMakeFiles/openmw-lib.dir/mwgui/dialogue.cpp.obj apps/openmw/CMakeFiles/openmw-lib.dir/mwworld/worldimp.cpp.obj apps/openmw/CMakeFiles/openmw-lib.dir/mwclass/npc.cpp.obj apps/openmw/CMakeFiles/openmw-lib.dir/mwgui/travelwindow.cpp.obj
       - name: Build only the game
         run: cmake --build build --target openmw --parallel 4
 
