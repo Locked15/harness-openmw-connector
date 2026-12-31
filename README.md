@@ -1,27 +1,9 @@
-# Zdo RPG AI
+# Project Harness
 
-System to make NPCs in the RPG alive.
+Разговоры с NPC в мире Morrowind через OpenMW. Rust обрабатывает события, а Lua передаёт состояние игры и показывает субтитры. Сценарий запускается без игры, ключей и микрофона.
 
-![Screenshot](./doc/screenshot.jpg)
+С установленным стабильным Rust выполните `cargo run --locked -- replay`. При первой сборке Cargo загрузит зависимости. В выводе ожидайте одну команду `SayMp3File` для `demo_merchant` и `pending=0`. Озвучка заменена тишиной. Процесс завершится сам.
 
-This is evolution of https://github.com/drzdo/immersive_morrowind_llm_ai
+[Документация Harness](docs/README.md) · [Происхождение кода](docs/reference/origins.md) · [GNU GPL v3](LICENSE)
 
-Right now this mod is primarily focused on Morrowind. But I would like to keep it extandable for other games as well.
-
-# Instructions
-
-Server:
-
-```sh
-dotnet run --project src/ZdoRpgAi.Server.Console -- --config .tmp/server-config.yaml
-```
-
-Client:
-
-```sh
-dotnet run --project src/ZdoRpgAi.Client.Console -- --config .tmp/client-config.yaml
-```
-
-Game mods:
-
-- Morrowind OpenMW https://github.com/drzdo/zdo-rpg-ai-openmw-mod
+Основано на Zdo RPG AI Дмитрия Зганяйко. Изменения Project Harness от 31.12.2026 включают Rust-клиент, адаптацию Lua и документацию.
