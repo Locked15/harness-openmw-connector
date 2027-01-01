@@ -1,4 +1,6 @@
 {
+  "field.strike_attempt": "You reach for the axe, ready to swing.",
+  "field.inspect": "You watch for a chance to slip the item into your pack.",
   "field.barter": "Ask to see the goods? Press Y to check whether trade is available.",
   "field.travel": "Ask for passage? Press Y to check whether travel is available.",
   "field.polite": ["please"],

@@ -345,7 +345,7 @@ local function updateField()
         end
         scene.items[1]={text=r.payload,time=now}
     end
-    widgets.showMessage(p.name..' — '..r.text)
+    widgets.showMessage(p.action and r.text or (p.name..' — '..r.text))
     if r.payload=='' and not p.action then
         local target=p.save and book or recent
         target:append(actor,channel.journal(p.query,r))
