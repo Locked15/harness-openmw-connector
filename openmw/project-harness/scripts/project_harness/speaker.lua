@@ -9,12 +9,52 @@ local actor, cell, suspended, sink
 local book=require('scripts.project_harness.journal').new()
 local options=storage.playerSection('SettingsProjectHarnessDialogue')
 local function remember() return options:get('remember')==true end
+local records=require('scripts.project_harness.observations').new()
+local lastHit, loaded, lastTheft = {}, 0, nil
+local function witnessing()
+    return options:get('enabled')==true and options:get('witnesses')==true
+end
+
 local checks = require('scripts.project_harness.checks')
 local core, async = require('openmw.core'), require('openmw.async')
 local widgets = require('openmw.ui')
 local history = storage.playerSection('ProjectHarnessResultIds')
 history:setLifeTime(storage.LIFE_TIME.GameSession)
 local scene, widget, context, sequence = nil, nil, nil, 0
+-- A successful engine contact is not proof of damage, a kill or an
+-- unprovoked attack. Ignore notifications crossing a load or a cell change.
+local function contact(e)
+    if not witnessing() or type(e)~='table' or type(e.at)~='number' or not e.target
+        or type(e.muted)~='boolean' or e.at<=loaded then return end
+    local npc,now=e.target,core.getRealTime()
+    if not (now>=e.at and now-e.at<=0.4) or not npc:isValid() or not npc.enabled
+        or npc==self.object or not self.cell or npc.cell~=self.cell or not types.NPC.objectIsInstance(npc)
+        or (npc.position-self.position):length()>360 then return end
+    if lastHit[npc.id] and lastHit[npc.id]>=e.at then return end
+    for id,time in pairs(lastHit) do if now-time>1 then lastHit[id]=nil end end
+    lastHit[npc.id]=e.at
+    local perception=require('scripts.project_harness.perception')
+    local rows=perception.snapshot(self.object,npc,'hit')
+    if e.muted then
+        for i=#rows,1,-1 do if rows[i].sense=='heard' then table.remove(rows,i) end end
+    end
+    if not types.Actor.isDead(npc) then
+        rows[#rows+1]={actor=npc,sense=perception.identifies(npc,self.object) and 'victim' or 'hurt'}
+    end
+    local n=records:record('hit',rows)
+    print('[HARNESS_OBSERVATION] hit listeners='..n)
+end
+
+local function pickup(e)
+    if not witnessing() or type(e)~='table' or e.status~='taken' or e.executed~=true
+        or e.inventoryDelta~=1 or e.removed~=true or e.activationRequested~=true
+        or type(e.id)~='string' or not history:get(e.id) or e.id==lastTheft
+        or type(e.observers)~='table' then return end
+    lastTheft=e.id
+    local n=records:record('take',e.observers)
+    print('[HARNESS_OBSERVATION] take listeners='..n)
+end
+
 local function report(result, status)
     print('[HARNESS_CHECK] id='..result.id..' verb='..result.verb..' status='..status)
 end
@@ -214,6 +254,7 @@ local function changed(data)
     if identity and remember() and eligible() then backlog=book:export(actor,identity.serial) end
     section:set('current', {
         conversation=identity,backlog=backlog,
+        observations=identity and witnessing() and records:export(actor,identity.serial) or nil,
         speech=integer(function() return types.NPC.stats.skills.speechcraft(player).modified end),
         personality=integer(function() return types.Actor.stats.attributes.personality(player).modified end),
         reputation=integer(function() return types.NPC.stats.reputation(player).current end, 0),
@@ -246,16 +287,24 @@ end
 clear()
 return {
     eventHandlers={
-        ProjectHarnessTheftResult=function(e) outcome(e,'theft') end,
+        ProjectHarnessContact=function(e) pcall(contact,e) end,
+        ProjectHarnessTheftResult=function(e) pcall(pickup,e); outcome(e,'theft') end,
         ProjectHarnessStrikeResult=function(e) outcome(e,'strike') end,
         DialogueResponse=function(d) pcall(response,d) end, ProjectHarnessAvailability=availability, UiModeChanged=function(data)
         if not pcall(changed, data) then clear() end
     end},
     engineHandlers={onLoad=function(data)
         clear()
-        book:load(remember() and data or nil)
+        lastHit,loaded,lastTheft={},core.getRealTime(),nil
+        local saved=remember() and type(data)=='table' and data or nil
+        local pair=saved and saved[1]==2 and saved or nil
+        book:load(pair and pair[2] or saved)
+        records:load(pair and options:get('witnesses')==true and pair[3] or nil)
     end, onSave=function()
-        if remember() then return book:save() end
+        if remember() then
+            if options:get('witnesses')==true then return {2,book:save(),records:save()} end
+            return book:save()
+        end
     end, onFrame=function()
         if sink and not remember() then sink:destroy(); sink=nil end
         if actor and not suspended and ui.getMode() == 'Dialogue' and not valid() then clear() end

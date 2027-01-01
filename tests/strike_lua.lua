@@ -122,7 +122,10 @@ local function setup()
         if not s.noMonitor then victim.eventHandlers[k](d) end
     end
     function player:sendEvent(k,d)
-        if k=='ProjectHarnessStrikeResult' then
+        if k=='ProjectHarnessContact' then
+            assert(d.target==target and d.at==s.now)
+            s.contacts=(s.contacts or 0)+1
+        elseif k=='ProjectHarnessStrikeResult' then
             s.results[#s.results+1]=d
         else
             listener.eventHandlers[k](d)

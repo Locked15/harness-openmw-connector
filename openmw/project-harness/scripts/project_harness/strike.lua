@@ -19,7 +19,15 @@ if not types.Player.objectIsInstance(self.object) then
         watch={id=d.id, player=d.player, weapon=d.weapon, expires=core.getRealTime()+4}
         d.player:sendEvent('ProjectHarnessStrikeReady',{id=d.id,actor=self.object})
     end
+    local function notify(data)
+        local player=data.attacker
+        if data.sourceType=='melee' and data.successful==true and player and player:isValid()
+            and types.Player.objectIsInstance(player) and self.cell==player.cell then
+            player:sendEvent('ProjectHarnessContact',{target=self.object,at=core.getRealTime(),muted=data.muteSound==true})
+        end
+    end
     local function hit(data)
+        pcall(notify,data)
         local w=watch
         if not w or core.getRealTime()>w.expires or data.sourceType~='melee'
             or data.attacker~=w.player or data.weapon~=w.weapon or type(data.successful)~='boolean' then return end

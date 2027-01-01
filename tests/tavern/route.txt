@@ -1,0 +1,15 @@
+@scene
+Call me {}. Did you see the fight?
+@walk
+Suncrest
+Briarleaf
+Ivybell
+Meadowlark
+Dawnmist
+Flintlock
+Rainpetal
+Thornbloom
+Heather
+Sapphire
+
+What would you advise me to do next? Use the name I gave you.

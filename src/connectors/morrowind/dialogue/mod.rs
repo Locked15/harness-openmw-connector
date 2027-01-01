@@ -14,6 +14,7 @@ mod follow;
 mod route;
 mod social;
 pub(crate) mod spoken;
+mod witness;
 mod world;
 pub(crate) use world::witness_answer;
 
@@ -695,11 +696,12 @@ impl Adapter {
                     job.history = memory.recent_turns(&actor)?;
                 }
             }
+            let answer = witness::answer(&job);
             self.pending = Some(Pending {
                 snapshot: body.clone(),
                 job: Arc::new(job),
                 sent: false,
-                answer: None,
+                answer,
                 grade: 0,
             });
         }
