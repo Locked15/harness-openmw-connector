@@ -3,6 +3,7 @@ pub mod dialogue;
 pub mod environment;
 pub mod motives;
 pub mod negotiation;
+pub mod quality;
 pub mod willingness;
 
 // A legal legacy record cannot contain a control character. Length-prefix

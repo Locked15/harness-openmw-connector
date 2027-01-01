@@ -122,7 +122,8 @@ enum Waiting {
     Model,
     Validate(u64),
     Receipt(u64),
-    ActionCheck(u64, Intent),
+    GradingFollow,
+    ActionCheck(u64, Intent, Option<i16>),
     ActionResult(u64, Intent, u64),
 }
 
@@ -342,11 +343,16 @@ impl Client {
             return self.validate_audio(None);
         }
         let turn = self.turn.as_ref().expect("active turn");
+        let grading = matches!(job, Job::GradeFollow { .. });
         if !self.worker.submit(turn.id, job) {
             eprintln!("Provider queue full");
             return self.cancel();
         }
-        self.waiting = Some(Waiting::Model);
+        self.waiting = Some(if grading {
+            Waiting::GradingFollow
+        } else {
+            Waiting::Model
+        });
         self.deadline = Instant::now() + Duration::from_secs(35);
         Ok(())
     }
@@ -455,6 +461,16 @@ impl Client {
                 self.cancel()?;
                 self.status("voice.status.unavailable")
             }
+            Ok(Output::FollowGrade(grade)) => {
+                if !matches!(self.waiting, Some(Waiting::GradingFollow)) {
+                    return Ok(());
+                }
+                if turn.aim != self.aim || !self.allow_follow || Instant::now() >= self.deadline {
+                    return self.cancel();
+                }
+                // The original snapshot may have expired while the worker was busy.
+                self.action_snapshot(Intent::Follow, Some(grade))
+            }
             Ok(Output::Words(words)) => {
                 turn.question = words;
                 self.resolve()
@@ -553,15 +569,15 @@ impl Client {
                     self.resolve()
                 }
             }
-            (Some(Waiting::ActionCheck(id, Intent::Follow)), "HarnessSnapshot")
+            (Some(Waiting::ActionCheck(id, Intent::Follow, grade)), "HarnessSnapshot")
                 if Some(*id) == m.response_to =>
             {
-                self.dispatch_action(*id, Intent::Follow, &m.data)
+                self.dispatch_action(*id, Intent::Follow, &m.data, *grade)
             }
-            (Some(Waiting::ActionCheck(id, Intent::Stop)), "GetCharactersWhoHear")
+            (Some(Waiting::ActionCheck(id, Intent::Stop, None)), "GetCharactersWhoHear")
                 if Some(*id) == m.response_to =>
             {
-                self.dispatch_action(*id, Intent::Stop, &m.data)
+                self.dispatch_action(*id, Intent::Stop, &m.data, None)
             }
             (Some(Waiting::ActionResult(id, intent, epoch)), "HarnessActionResult")
                 if Some(*id) == m.response_to =>
@@ -877,7 +893,7 @@ pub fn run(args: &[String]) -> Result<()> {
                 eprintln!("Turn timed out");
                 if matches!(
                     client.waiting,
-                    Some(Waiting::ActionCheck(_, Intent::Follow))
+                    Some(Waiting::ActionCheck(_, Intent::Follow, _))
                 ) {
                     // This is a refusal, never an action retry. Speech still
                     // requires the normal final check for a present listener.

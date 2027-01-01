@@ -215,6 +215,14 @@ fn classify(request: &Request) -> Option<Decision> {
     }))
 }
 
+pub(super) fn effort(r: &Request) -> Option<&'static str> {
+    match classify(r)? {
+        Decision::Act(Verb::Take) => Some("theft_or_pickup"),
+        Decision::Act(verb) => Some(verb.as_str()),
+        _ => None,
+    }
+}
+
 fn locate(request: &Request) -> std::result::Result<&environment::Item, &'static str> {
     let q = locale::normalize(&request.query);
     let noun = locale::keys("world_noun.")
@@ -292,7 +300,12 @@ fn addressed_target(request: &Request, scene: &Snapshot) -> bool {
         || locale::mentions(&words, "skeptic.direct_target")
 }
 
-fn resolve(request: &Request, verb: Verb) -> std::result::Result<(Plan, String), &'static str> {
+fn resolve(
+    request: &Request,
+    verb: Verb,
+    grade: i16,
+    roll: u8,
+) -> std::result::Result<(Plan, String), &'static str> {
     let item = locate(request)?;
     let scene = request.scene.as_ref().ok_or("world.denied")?;
     if matches!(verb, Verb::Throw | Verb::Strike) && !addressed_target(request, scene) {
@@ -303,6 +316,34 @@ fn resolve(request: &Request, verb: Verb) -> std::result::Result<(Plan, String),
         verb,
     };
     let plan = environment::plan(scene, intent).map_err(|_| "world.denied")?;
+    {
+        // Only check preparation. We know the reach, load and (sometimes)
+        // planning ability, not the native combat or detection rolls.
+        let distance = |position: [f64; 3]| {
+            scene
+                .player
+                .into_iter()
+                .zip(position)
+                .map(|(a, b)| (a - b).powi(2))
+                .sum::<f64>()
+                .sqrt()
+        };
+        let planning = request
+            .state
+            .as_ref()
+            .map_or(0, |s| (s.player.intelligence.clamp(0, 100) - 50) / 5);
+        let reach = (distance(item.position) / 12.) as i16;
+        let load = item.weight.min(15.) as i16;
+        let aim = match verb {
+            Verb::Throw => (distance(scene.target.position) / 70.) as i16,
+            Verb::Strike => (distance(scene.target.position) / 14.) as i16,
+            Verb::Move | Verb::Take => 0,
+        };
+        let base = (65 + planning - reach - load - aim).clamp(20, 80);
+        if !crate::connectors::morrowind::quality::resolve(base, grade, roll).success {
+            return Err("check.failed");
+        }
+    }
     Ok((plan, item.name.clone()))
 }
 
@@ -371,12 +412,25 @@ impl World {
         incident(&self.social(memory), &scene.target.uid)
     }
 
+    #[allow(dead_code)]
     pub(super) fn receive(
         &mut self,
         r: &mut Request,
         dir: &Path,
         en: bool,
         memory: &mut Memory,
+    ) -> Result<bool> {
+        self.receive_graded(r, dir, en, memory, 0, 1)
+    }
+
+    pub(super) fn receive_graded(
+        &mut self,
+        r: &mut Request,
+        dir: &Path,
+        en: bool,
+        memory: &mut Memory,
+        grade: i16,
+        roll: u8,
     ) -> Result<bool> {
         if self.offer.as_ref().is_some_and(|o| !o.issued) {
             self.offer = None;
@@ -416,7 +470,7 @@ impl World {
                     reply(line("world.denied"), "")?;
                     return Ok(true);
                 }
-                match resolve(r, verb) {
+                match resolve(r, verb, grade, roll) {
                     Err(reason) => reply(line(reason), "")?,
                     Ok((plan, name)) => {
                         let input = plan.call().input;
@@ -523,6 +577,44 @@ impl World {
 mod report_tests {
     use super::super::tests::request;
     use super::*;
+
+    #[test]
+    fn quality_gates_proposal_only_after_world_validation() {
+        let mut r = request("ask", "[I steal the cup.]", &[]);
+        r.scene=Some(Snapshot::parse(&serde_json::json!({
+            "version":"v1","id":r.id,"cell":"shop","player":[0,0,0],
+            "target":{"uid":"42-0","recordId":"darvame hleran","position":[130,0,0],"hp":10},
+            "items":[{"uid":"8-0","recordId":"misc_com_wood_cup_01","name":"Cup",
+            "position":[42,3,51],"owner":"darvame hleran","allowed":false,"weight":0.5,
+            "canTake":true,"canThrow":true}]
+        }).to_string()).unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("request.txt"), format!("{}\n", r.id)).unwrap();
+        let mut world = World::default();
+        let mut memory = Memory::open(":memory:").unwrap();
+        assert!(
+            world
+                .receive_graded(&mut r, dir.path(), true, &mut memory, -5, 1)
+                .unwrap()
+        );
+        assert!(r.scene.is_some() && world.offer.is_none());
+        let response = || std::fs::read_to_string(dir.path().join("response.txt")).unwrap();
+        assert!(!response().contains("proposal.v1"));
+        assert_eq!(
+            super::super::decode(response().lines().nth(2).unwrap(), 2048).unwrap(),
+            locale::text(true, "check.failed")
+        );
+        r.scene.as_mut().unwrap().items[0].can_take = false;
+        assert!(matches!(resolve(&r, Verb::Take, 5, 1), Err("world.denied")));
+        r.scene.as_mut().unwrap().items[0].can_take = true;
+        assert!(
+            world
+                .receive_graded(&mut r, dir.path(), true, &mut memory, 5, 100)
+                .unwrap()
+        );
+        assert!(response().contains("proposal.v1 123-1 take 8-0"));
+        assert!(!world.offer.unwrap().issued);
+    }
 
     #[test]
     fn reported_theft_and_violence_are_not_player_commands() {

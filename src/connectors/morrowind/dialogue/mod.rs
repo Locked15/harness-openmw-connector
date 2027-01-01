@@ -1,7 +1,9 @@
 //! Single-snapshot IPC for the native dialogue window, independent of voice IPC.
+mod approach;
 mod language;
 mod lines;
 mod settings;
+mod theft;
 mod transactions;
 use settings::Settings;
 mod locale;
@@ -333,7 +335,11 @@ fn encode_response(id: &str, index: Option<usize>, text: &str, control: &str) ->
     output
 }
 
+#[derive(Clone)]
 struct Job {
+    grade: i16,
+    check: Option<approach::Check>,
+    native: bool,
     style: Option<[i16; 4]>,
     options: Option<Settings>,
     history: Vec<(String, String)>,
@@ -353,6 +359,9 @@ impl Job {
             route::select(&request)
         };
         Self {
+            grade: 0,
+            check: None,
+            native: false,
             style: None,
             options: None,
             history: Vec::new(),
@@ -391,6 +400,7 @@ struct Pending {
     job: Arc<Job>,
     sent: bool,
     answer: Option<Answer>,
+    grade: i16,
 }
 
 struct Exchange {
@@ -413,6 +423,7 @@ impl Drop for Worker {
 }
 
 struct Adapter {
+    live: bool,
     library: bool,
     awaiting_receipt: VecDeque<Exchange>,
     world: world::World,
@@ -420,7 +431,7 @@ struct Adapter {
     pending: Option<Pending>,
     english: bool,
     outgoing: mpsc::SyncSender<Arc<Job>>,
-    incoming: mpsc::Receiver<(String, Answer)>,
+    incoming: mpsc::Receiver<(String, Answer, i16)>,
     _worker: Worker,
 }
 
@@ -458,7 +469,15 @@ impl Adapter {
                 } else {
                     Some(&provider)
                 };
+                let mut job = (*job).clone();
+                job.grade = active.map_or(0, |p| approach::grade(&job, p, &mut budget));
+                let local_check = job
+                    .check
+                    .is_some_and(|check| !matches!(check, approach::Check::Social(_)));
                 let mut text = match active {
+                    Some(p) if local_check => {
+                        lines::reaction(p, &job, &mut budget).unwrap_or_else(|| Answer::local(&job))
+                    }
                     None => Answer::local(&job),
                     Some(p) if matches!(job.request.kind, Kind::Click | Kind::Preview) => {
                         if job.options.as_ref().is_some_and(|s| !s.ai_drafts) {
@@ -474,12 +493,16 @@ impl Adapter {
                 {
                     text = Answer::local(&job);
                 }
-                if results.send((job.request.id.clone(), text)).is_err() {
+                if results
+                    .send((job.request.id.clone(), text, job.grade))
+                    .is_err()
+                {
                     break;
                 }
             }
         });
         Self {
+            live,
             library: false,
             world: world::World::default(),
             awaiting_receipt: VecDeque::new(),
@@ -534,7 +557,7 @@ impl Adapter {
             self.world.poll(dir, self.english, memory)?;
         }
         let body = snapshot(&dir.join("request.txt"))?;
-        self.poll_snapshot(dir, memory, body, send)
+        self.poll_snapshot(dir, memory, body, |d, i, n, t, _| send(d, i, n, t))
     }
 
     fn poll_snapshot(
@@ -542,7 +565,7 @@ impl Adapter {
         dir: &Path,
         memory: &mut Memory,
         body: String,
-        send: impl FnOnce(&Path, &str, Option<usize>, &str) -> io::Result<()>,
+        send: impl FnOnce(&Path, &str, Option<usize>, &str, &str) -> io::Result<()>,
     ) -> Result<()> {
         let input = dir.join("request.txt");
         let Some(id) = body.lines().next().filter(|s| valid_id(s)) else {
@@ -561,7 +584,7 @@ impl Adapter {
                 let Some(settings) = decode(hex.strip_suffix('\n').unwrap_or(hex), 2700)
                     .and_then(|s| Settings::parse(&s))
                 else {
-                    send(dir, id, None, "")?;
+                    send(dir, id, None, "", "")?;
                     return Ok(());
                 };
                 (&body[..before.len() + 1], Some(settings))
@@ -569,14 +592,28 @@ impl Adapter {
                 (body.as_str(), None)
             };
             let Some(mut request) = Request::parse(request_body) else {
-                send(dir, id, None, "")?;
+                send(dir, id, None, "", "")?;
                 return Ok(());
             };
+            let check = approach::classify(&request, self.library, options.as_ref());
             if self.library {
+                if let Some(prefs) = options.as_ref()
+                    && let Some(data) = social::Snapshot::from_menu(prefs)
+                {
+                    request.state = Some(data);
+                }
                 if !matches!(request.kind, Kind::Preview | Kind::Click | Kind::Ask) {
                     return Ok(());
                 }
-            } else {
+            } else if !matches!(
+                check,
+                Some(
+                    approach::Check::Follow
+                        | approach::Check::Physical(_)
+                        | approach::Check::Taunt
+                        | approach::Check::Admire
+                )
+            ) {
                 if follow::handle(dir, &request, self.english)? {
                     return Ok(());
                 }
@@ -603,6 +640,11 @@ impl Adapter {
                 game_english
             };
             let mut job = Job::new(request, english);
+            job.native = self.library;
+            job.check = check;
+            if job.check.is_some() {
+                job.index = None;
+            }
             if let Some(prefs) = &options {
                 job.style = prefs.style;
                 if prefs.balmora && matches!(job.request.kind, Kind::Preview | Kind::Click) {
@@ -610,6 +652,7 @@ impl Adapter {
                 }
             }
             if self.library
+                && !options.as_ref().is_some_and(|p| p.facts.is_some())
                 && job.index.is_none()
                 && job.request.kind == Kind::Ask
                 && !job.request.query.contains(['?', '？', '[', ']'])
@@ -628,6 +671,7 @@ impl Adapter {
                     && row.next().is_none()
                 {
                     job.index = Some(i);
+                    job.check = None;
                 }
             }
             job.options = options;
@@ -643,6 +687,7 @@ impl Adapter {
                 job: Arc::new(job),
                 sent: false,
                 answer: None,
+                grade: 0,
             });
         }
         let Some(current) = &mut self.pending else {
@@ -655,9 +700,10 @@ impl Adapter {
         }
         // Preserve the completed result across failed reads and atomic renames.
         if current.answer.is_none() {
-            for (answered, text) in self.incoming.try_iter() {
+            for (answered, text, grade) in self.incoming.try_iter() {
                 if answered == id {
                     current.answer = Some(text);
+                    current.grade = grade;
                 }
             }
             if Instant::now() >= job.deadline {
@@ -676,10 +722,85 @@ impl Adapter {
             // A response always carries the source ID. The engine must check it
             // against its current NPC and option snapshot before dispatch.
             if body == snapshot(&input)? {
-                send(dir, id, job.index, &answer.text)?;
+                let grade = current.grade;
+                let mut text = answer.text.clone();
+                let mut event = String::new();
+                if let Some(check) = job.check {
+                    // Keep the patched engine's offline replay deterministic.
+                    // Live neutral grades use the same roll as every other grade.
+                    let roll = if job.native || self.live {
+                        super::quality::roll(approach::actor(job), check.key())
+                    } else {
+                        1
+                    };
+                    if job.native {
+                        if let Some((line, message)) = approach::result(job, grade) {
+                            if answer.source != "reaction" || message.is_empty() {
+                                text = line;
+                            }
+                            event = message;
+                        }
+                    } else {
+                        let delivered = match check {
+                            approach::Check::Follow => {
+                                follow::handle_graded(dir, &job.request, job.english, grade, roll)?
+                            }
+                            approach::Check::Physical(_) => self.world.receive_graded(
+                                &mut job.request.clone(),
+                                dir,
+                                job.english,
+                                memory,
+                                grade,
+                                roll,
+                            )?,
+                            approach::Check::Taunt | approach::Check::Admire => {
+                                let chance = job
+                                    .request
+                                    .state
+                                    .as_ref()
+                                    .map(|s| {
+                                        50 + (s.player.speech.clamp(0, 100)
+                                            - s.resistance.clamp(0, 100))
+                                            / 2
+                                    })
+                                    .unwrap_or(0);
+                                let passed = super::quality::resolve(chance, grade, roll).success;
+                                let key = match (check == approach::Check::Admire, passed) {
+                                    (true, true) => "check.admire_ok",
+                                    (true, false) => "check.admire_fail",
+                                    (false, true) => "check.taunt_ok",
+                                    (false, false) => "check.taunt_fail",
+                                };
+                                let control = if passed && job.request.state.is_some() {
+                                    if check == approach::Check::Admire {
+                                        "admire.v1"
+                                    } else {
+                                        "insult.v1"
+                                    }
+                                } else {
+                                    ""
+                                };
+                                respond_control(
+                                    dir,
+                                    id,
+                                    None,
+                                    locale::text(job.english, key),
+                                    control,
+                                )?;
+                                true
+                            }
+                            _ => false,
+                        };
+                        if delivered {
+                            self.pending = None;
+                            return Ok(());
+                        }
+                    }
+                }
+                send(dir, id, job.index, &text, &event)?;
                 if job.request.kind == Kind::Ask
                     && job.index.is_none()
-                    && !answer.text.is_empty()
+                    && !text.is_empty()
                     && let Some(actor) = job.request.memory_key()
                 {
                     if self.awaiting_receipt.len() == 32 {
@@ -690,12 +811,22 @@ impl Adapter {
                         epoch: memory.epoch(),
                         actor,
                         question: job.request.query.clone(),
-                        reply: answer.text.clone(),
+                        reply: text.clone(),
                         published: Instant::now(),
                     });
                 }
                 {
                     use std::io::Write;
+                    if let Some(check) = job.check {
+                        let _ = writeln!(
+                            io::stdout().lock(),
+                            "check action={} grade={} roll={} event={}",
+                            check.key(),
+                            grade,
+                            super::quality::roll(approach::actor(job), check.key()),
+                            !event.is_empty()
+                        );
+                    }
                     let _ = writeln!(
                         io::stdout().lock(),
                         "dialogue kind={} source={} lang={} options={}",

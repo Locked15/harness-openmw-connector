@@ -238,6 +238,7 @@ fn blocked_provider_expires_locally() {
     let (outgoing, _unavailable) = mpsc::sync_channel(0);
     let (_sender, incoming) = mpsc::channel();
     let mut adapter = Adapter {
+        live: false,
         library: false,
         _worker: Worker(None),
         world: world::World::default(),
@@ -737,4 +738,72 @@ fn isolated_transactions_are_monotonic_and_never_switch_sessions() {
     }
     fs::write(root.join("features.v2"), "invalid").unwrap();
     assert!(transactions::Transport::prepare(root).is_err());
+}
+
+#[test]
+fn same_speaker_and_action_keep_the_roll_across_languages_and_grades() {
+    let settings =
+        Settings::parse("auto||en|||||||||||0|0|1|50,50,0,50|0|666172676f7468,45,50,0,0,0,1,50")
+            .unwrap();
+    let options = [("persuasion", "Persuasion")];
+    let evaluate = |query: &str, grade| {
+        let mut job = Job::new(request("ask", query, &options), true);
+        job.check = approach::classify(&job.request, true, Some(&settings));
+        job.options = Some(settings.clone());
+        approach::result(&job, grade).map(|(_, event)| event)
+    };
+    for (verb, en, ru) in [
+        (
+            "taunt",
+            "You could lose your ring in an empty pocket!",
+            "Ты болван!",
+        ),
+        (
+            "admire",
+            "I admire your courage, Fargoth.",
+            "Восхищаюсь твоим мужеством.",
+        ),
+        ("theft", "[I steal the bread.]", "[Краду хлеб.]"),
+        (
+            "follow",
+            "They are robbing you again. I can help, come with me!",
+            "Тебя опять обкрадывают. Я хочу помочь, пойдём со мной!",
+        ),
+    ] {
+        let low = evaluate(en, -5).unwrap();
+        let high = evaluate(ru, 5).unwrap();
+        assert!(
+            low.starts_with(&format!("result.v1 {verb} -5 0 ")),
+            "{en}: {low}"
+        );
+        assert!(
+            high.starts_with(&format!("result.v1 {verb} 5 100 ")),
+            "{ru}: {high}"
+        );
+        assert_eq!(
+            low.split_whitespace().nth(4),
+            high.split_whitespace().nth(4)
+        );
+    }
+    for phrase in [
+        "Follow me.",
+        "I helped you, please come with me.",
+        "You fool?",
+        "«Ты болван!»",
+        "I steal the bread.",
+        "[I steal a key.]",
+        "They said you fool.",
+        "I admire your courage, you fool!",
+    ] {
+        assert!(
+            evaluate(phrase, 5).unwrap_or_default().is_empty(),
+            "{phrase}"
+        );
+    }
+    for kind in ["preview", "click"] {
+        assert!(
+            approach::classify(&request(kind, "You fool!", &options), true, Some(&settings))
+                .is_none()
+        );
+    }
 }

@@ -163,6 +163,41 @@ impl Budget {
     }
 }
 
+// A character may word a reaction, but receives neither the roll nor the event.
+// Delivery always recomputes the event from the frozen snapshot and the grade.
+pub(super) fn reaction(provider: &Provider, job: &Job, budget: &mut Budget) -> Option<Answer> {
+    use super::approach::{self, Check};
+    if !job.native || !matches!(job.check, Some(Check::Taunt | Check::Admire)) {
+        return None;
+    }
+    let Provider::LiteLLM(client) = provider else {
+        return None;
+    };
+    let (reference, event) = approach::result(job, job.grade)?;
+    let remaining = job.deadline.checked_duration_since(Instant::now())?;
+    if event.is_empty() || remaining.is_zero() || !budget.reserve() {
+        return None;
+    }
+    let data = json!({"name":locale::npc_name(job.english,&job.request.npc),
+        "visitor":job.request.query,"reference":reference});
+    let text = client
+        .dialogue(
+            locale::text(job.english, "check.reaction_prompt"),
+            data,
+            remaining.min(std::time::Duration::from_millis(1500)),
+        )
+        .ok()?;
+    (text.chars().count() <= 170
+        && !text.chars().any(char::is_numeric)
+        && !text.contains(['*', ':'])
+        && valid(job, &text)
+        && super::language::accepts(job.english, &text))
+    .then_some(Answer {
+        text,
+        source: "reaction",
+    })
+}
+
 pub(super) fn render(provider: &Provider, job: &Job, budget: &mut Budget) -> Answer {
     if super::social::intent(&job.request).is_some() {
         return Answer {

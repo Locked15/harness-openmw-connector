@@ -773,10 +773,11 @@ void DialogueWindow::pollChat()
                 onByeClicked(nullptr);
             return;
         }
-        if (control == "insult.v1" && mPtr.getClass().isNpc() && mAccepted.empty())
+        if ((control == "insult.v1" || control == "admire.v1") && mPtr.getClass().isNpc() && mAccepted.empty())
         {
             const int before = mPtr.getClass().getNpcStats(mPtr).getBaseDisposition();
-            MWBase::Environment::get().getDialogueManager()->applyBarterDispositionChange(-std::clamp(before, 0, 5));
+            const int change = control == "admire.v1" ? 100 - std::clamp(before, 95, 100) : -std::clamp(before, 0, 5);
+            MWBase::Environment::get().getDialogueManager()->applyBarterDispositionChange(change);
 #ifdef HARNESS_TRAVEL_TEST
             Log(Debug::Info) << "[WORLD_INPUT] disposition=" << before << "," << mPtr.getClass().getNpcStats(mPtr).getBaseDisposition();
 #endif
