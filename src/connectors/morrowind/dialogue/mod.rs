@@ -12,6 +12,7 @@ pub use locale::{npc_name, ui_text};
 mod draft;
 mod field;
 mod follow;
+mod rewrite;
 mod route;
 mod social;
 pub(crate) mod spoken;
@@ -357,7 +358,7 @@ struct Job {
 impl Job {
     fn new(request: Request, english: bool) -> Self {
         let deadline = Instant::now() + request.kind.timeout();
-        let index = if social::intent(&request).is_some() {
+        let index = if request.kind == Kind::Rewrite || social::intent(&request).is_some() {
             None
         } else {
             route::select(&request)
@@ -600,30 +601,41 @@ impl Adapter {
                 send(dir, id, None, "", "")?;
                 return Ok(());
             };
-            let check = approach::classify(&request, self.library, options.as_ref());
+            // The question attached to an INFO is context, not a second submission.
+            let rewriting = request.kind == Kind::Rewrite;
+            let check = if rewriting {
+                None
+            } else {
+                approach::classify(&request, self.library, options.as_ref())
+            };
             if self.library {
                 if let Some(prefs) = options.as_ref()
                     && let Some(data) = social::Snapshot::from_menu(prefs)
                 {
                     request.state = Some(data);
                 }
-                if request.kind == Kind::Rewrite {
-                    if !options.as_ref().is_some_and(|p| p.rewrite) || !request.actions.is_empty() {
+                if rewriting {
+                    if !self.live
+                        || !options.as_ref().is_some_and(Settings::allows_rewrite)
+                        || !request.actions.is_empty()
+                    {
                         send(dir, id, None, "", "")?;
                         return Ok(());
                     }
                 } else if !matches!(request.kind, Kind::Preview | Kind::Click | Kind::Ask) {
                     return Ok(());
                 }
-            } else if !matches!(
-                check,
-                Some(
-                    approach::Check::Follow
-                        | approach::Check::Physical(_)
-                        | approach::Check::Taunt
-                        | approach::Check::Admire
+            } else if !rewriting
+                && !matches!(
+                    check,
+                    Some(
+                        approach::Check::Follow
+                            | approach::Check::Physical(_)
+                            | approach::Check::Taunt
+                            | approach::Check::Admire
+                    )
                 )
-            ) {
+            {
                 if follow::handle(dir, &request, self.english)? {
                     return Ok(());
                 }
@@ -636,7 +648,7 @@ impl Adapter {
             }
             let trust = self.world.observe(&request, memory)?;
             let game_english = options.as_ref().map_or(self.english, |s| s.english);
-            let english = if request.kind == Kind::Ask && self.library {
+            let english = if self.library && matches!(request.kind, Kind::Ask | Kind::Rewrite) {
                 language::choose(
                     game_english,
                     &request.query,
@@ -827,7 +839,11 @@ impl Adapter {
                 }
                 send(dir, id, job.index, &text, &event)?;
                 if !job.field
-                    && job.request.kind == Kind::Ask
+                    && (job.request.kind == Kind::Ask
+                        || (self.library
+                            && job.request.kind == Kind::Rewrite
+                            && answer.source == "live"
+                            && !job.request.query.trim().is_empty()))
                     && job.index.is_none()
                     && !text.is_empty()
                 {

@@ -36,14 +36,17 @@ player.position=pos(0)
 local me={object=player,cell=player.cell,position=player.position,isActive=yes}
 local key={H=1,Y=2,Escape=3,Enter=4,NP_Enter=5}
 local ui={modes={}}
+local modeEvent, suppress
 function ui.getMode() return ui.modes[#ui.modes] end
 function ui.addMode(mode,options)
     assert(not ui.getMode() and mode=='Interface' and not next(options.windows))
     ui.modes={mode}
+    modeEvent={newMode=mode}
 end
 function ui.removeMode(mode)
     assert(mode=='Interface' and ui.getMode()==mode and #ui.modes==1)
     ui.modes={}
+    modeEvent={oldMode=mode}
 end
 local p=package.loaded
 p['openmw.interfaces']={UI=ui,MWUI={templates={boxSolid={}}}}
@@ -81,12 +84,20 @@ editor.init(function(text,to)
     assert(not ui.getMode() and not root and not editor.isOpen() and to==npc)
     delivered[#delivered+1]=text
 end)
+local function acknowledge()
+    local event=modeEvent
+    modeEvent=nil
+    if event and not suppress then editor.onModeChanged(event) end
+end
 local function press(k,ctrl)
+    acknowledge()
     editor.onKeyPress{code=key[k],symbol='р',withCtrl=ctrl}
+    acknowledge()
 end
 local function frame(dt)
     clock=clock+(dt or .05)
     if not paused and not ui.getMode() then sim=sim+(dt or .05) end
+    acknowledge()
     editor.onFrame()
 end
 local function enter(text)
@@ -118,7 +129,8 @@ local stale=enter('Hello')
 assert(not root and #delivered==0)
 frame();assert(delivered[1]=='Hello')
 press('H');stale.textChanged('wrong');stale.keyPress{code=key.Escape};assert(root)
-editor.onLoad();assert(not root)
+editor.onLoad();assert(not root and ui.getMode()=='Interface')
+ui.modes={}
 enter('hello');target=other;frame();assert(#delivered==1)
 target=npc
 for _,bad in ipairs({'[]','[ ]','[a][b]','foo [a]','[a] b','[a[b]]','[a','a]','x#y','a\nb',('a'):rep(385)}) do
@@ -182,4 +194,122 @@ lang=en
 enter('[I pick up the cup.]');approve();frame(3)
 assert(activated==2 and message==en.field_unverified and not editor.isOpen())
 assert(#delivered==2 and accepted==1)
-print('Field editor and isolated item activation OK')
+-- A pushed menu retains its mode and target. On return only the empty
+-- Interface owned by this editor is removed.
+target=npc
+press('H')
+ui.modes={'Interface','Journal'}
+editor.onModeChanged{oldMode='Interface',newMode='Journal'}
+frame()
+assert(not root and ui.getMode()=='Journal' and editor.isOpen())
+ui.modes={'Interface'}
+editor.onModeChanged{oldMode='Journal',newMode='Interface'}
+frame()
+assert(not ui.getMode() and not editor.isOpen())
+press('H')
+ui.modes={'Interface','Dialogue'}
+frame()
+assert(ui.getMode()=='Dialogue' and not root)
+ui.modes={'Dialogue'}
+frame()
+assert(ui.getMode()=='Dialogue' and not editor.isOpen())
+ui.modes={'Interface'}
+frame()
+assert(ui.getMode()=='Interface')
+ui.modes={}
+
+-- Closing a save while covered must drop authority over the next stack.
+press('H')
+ui.modes={'Interface','Journal'}
+frame(); editor.onLoad()
+ui.modes={'Interface'}
+frame();assert(ui.getMode()=='Interface' and not editor.isOpen())
+ui.modes={}
+-- A locally changed mode stack is not proof of an engine transition.
+suppress=true
+enter('Do not send')
+assert(root and editor.isOpen())
+frame(2.1)
+assert(not root and not editor.isOpen() and message==en.field_unavailable)
+suppress=false
+enter('Wait for close')
+suppress=true
+frame();frame(2.1)
+assert(not editor.isOpen() and not root)
+suppress=false
+-- Neither waiting for Y nor suspending between confirmation and actual
+-- gameplay may carry a stale physical command into the resumed session.
+enter('[look]')
+for _=1,320 do frame(.05) end
+press('Y');frame();frame()
+assert(not editor.isOpen() and message==en.field_expired)
+enter('[look]');frame();press('Y');frame(35);frame()
+assert(not editor.isOpen() and message==en.field_expired)
+assert(editor.confirm(npc,'Trade?',accept))
+frame();press('Y');frame();frame(1.7)
+assert(not editor.isOpen() and accepted==1 and message==en.field_expired)
+target=cup
+enter('[take cup]');frame();press('Y');frame(2);frame()
+assert(activated==2 and #delivered==2 and not editor.isOpen())
+-- Ordinary typing is not timed out. A fresh key is still needed.
+target=npc
+press('H');frame(20);assert(root)
+press('Escape')
+enter('Still here');frame()
+assert(#delivered==3 and delivered[3]=='Still here')
+-- A queued acknowledgement that arrives after its deadline cannot arm
+-- text or a service even when it runs before the next onFrame timeout.
+suppress=true
+local late=enter('Expired entry')
+suppress=false
+clock=clock+2.1
+editor.onModeChanged{newMode='Interface'}
+late.keyPress{code=key.Enter}
+frame()
+assert(not root and not editor.isOpen() and not ui.getMode() and #delivered==3)
+assert(editor.confirm(npc,'Trade?',accept))
+clock=clock+2
+acknowledge()
+press('Y');frame();frame()
+assert(not root and not editor.isOpen() and accepted==1)
+
+-- A matching name on its own does not prove that our panel came back.
+-- A delayed return from the same overlay does, even after a disabled tick.
+press('H')
+ui.modes={'Interface','Journal'}
+editor.onModeChanged{oldMode='Interface',newMode='Journal'}
+ui.modes={'Interface'}
+editor.onFrame(true)
+assert(editor.isOpen() and ui.getMode()=='Interface')
+editor.onModeChanged{oldMode='Journal',newMode='Interface'}
+editor.onFrame(true)
+assert(not editor.isOpen() and not ui.getMode())
+press('H')
+ui.modes={'Interface','Journal'}
+frame()
+ui.modes={'Interface'}
+editor.onModeChanged{oldMode='Journal'}
+editor.onModeChanged{newMode='Interface'}
+frame()
+assert(not editor.isOpen() and ui.getMode()=='Interface')
+ui.modes={}
+press('H')
+editor.onModeChanged{oldMode='Dialogue',newMode='Interface'}
+frame()
+assert(not editor.isOpen() and not root and ui.getMode()=='Interface')
+ui.modes={}
+-- A missing return notification must not keep a stale cleanup request alive.
+press('H')
+ui.modes={'Interface','Journal'}
+frame()
+ui.modes={'Interface'}
+frame();frame(2.1)
+assert(not editor.isOpen() and ui.getMode()=='Interface')
+ui.modes={}
+-- A foreign menu opened before delivery invalidates a queued close.
+enter('Never send')
+ui.modes={'Dialogue'}
+frame()
+assert(not editor.isOpen() and ui.getMode()=='Dialogue' and #delivered==3)
+ui.modes={}
+print('Field editor, mode acknowledgements, expiration and isolated item activation OK')

@@ -60,8 +60,9 @@ local function check(bits, fields)
     assert(bits==prefix and (#fields==19 or #fields==20 or #fields==22 or #fields==23))
     assert(hex:gsub('..',function(s) return string.char(tonumber(s,16)) end)==table.concat(fields,'|'))
 end
-local values={'auto','','en','','','','','','','','','','','0','0','1','','0',''}
+local values={'auto','','en','','','','','','','','','','','0','1','1','','0',''}
 check('111',values)
+assert(registered.rewrite:get('rewrite')==true)
 assert(not registered.language)
 for _, lang in ipairs({'en','ru'}) do
     local text=assert(io.open(path..'l10n/ProjectHarness/'..lang..'.yaml'))
@@ -85,7 +86,7 @@ for i,k in ipairs({'chat','player_character','game_master','director','target','
     registered[k]:set(k,'m'..i)
     values[i+3]='m'..i
 end
-values[1],values[2],values[14],values[15],values[16]='offline','lab-1','1','1','0'
+values[1],values[2],values[14],values[15],values[16]='offline','lab-1','1','0','0'
 frame(.02)
 check('000', values)
 local previous=root

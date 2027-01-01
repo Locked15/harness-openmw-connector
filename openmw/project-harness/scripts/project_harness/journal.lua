@@ -156,4 +156,24 @@ function Journal:export(actor,serial)
     return prefix..table.concat(pairs,';')
 end
 
-return {new=function() return setmetatable({rows={}},Journal) end}
+-- Tickets are decimal strings, often wider than a Lua number's mantissa.
+local function newer(id,prior)
+    return not prior or #id>#prior or (#id==#prior and id>prior)
+end
+
+local function line(wire,question,latest)
+    if type(wire)~='string' or #wire>8240 then return end
+    local role,id,origin,hex=wire:match('^([qar]) (%d+) (%d+) ([0-9a-f]+)$')
+    if not ticket(id) or not ticket(origin) then return end
+    if role=='q' then
+        if id~=origin or not newer(id,latest) then return end
+    else
+        if not question or origin~=question.id or origin~=latest then return end
+        if (role=='a' and id~=origin) or (role=='r' and not newer(id,origin)) then return end
+    end
+    local text=decode(hex,role=='q' and 4096 or 2048)
+    if not text or not text:find('%S') then return end
+    return {role=role,id=id,text=text,hex=hex,action=text:match('^%s*%[')~=nil}
+end
+
+return {line=line,new=function() return setmetatable({rows={}},Journal) end}
