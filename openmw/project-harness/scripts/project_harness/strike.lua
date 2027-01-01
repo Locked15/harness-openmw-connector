@@ -43,18 +43,23 @@ if not types.Player.objectIsInstance(self.object) then
 end
 
 local ui = require('openmw.interfaces').UI
+local widgets = require('openmw.ui')
 local input = require('openmw.input')
 local camera = require('openmw.camera')
 local nearby = require('openmw.nearby')
 local storage = require('openmw.storage')
 local util = require('openmw.util')
+local checks = require('scripts.project_harness.checks')
+local settings = storage.playerSection('SettingsProjectHarnessDialogue')
 local player = self.object
 local attempts = storage.playerSection('ProjectHarnessStrikeIds')
 attempts:setLifeTime(storage.LIFE_TIME.GameSession)
 local conversation, closed, job
+local field, lastSerial = nil, 0
 
 local function mode(d)
-    closed=nil
+    closed,field=nil,nil
+    if job and job.field and not job.released then job.cancelled=true end
     if d.newMode=='Dialogue' and d.arg then
         conversation={actor=d.arg,cell=self.cell}
     elseif d.oldMode=='Dialogue' and not d.newMode and conversation then
@@ -90,21 +95,40 @@ local function integer(x,a,b)
     return type(x)=='number' and x>=a and x<=b and x==math.floor(x)
 end
 
+local function fieldReady(view)
+    local now=core.getRealTime()
+    if type(view.time)~='number' or not (now>=view.time and now-view.time<8)
+        or settings:get('enabled')~=true or settings:get('field_enabled')~=true
+        or not self:isActive() or ui.getMode() or core.isWorldPaused() or widgets.getCursorVisible()
+        or self.cell~=view.cell then return false end
+    local ok,paired=pcall(checks.pair,view.actor,player,110)
+    if not ok or not paired then return false end
+    local focus=camera.getFocusRay()
+    return focus and focus.hitObject==view.actor
+end
+
 local function check(e)
-    if type(e)~='table' or e.verb~='strike' or not validId(e.id) or attempts:get(e.id) then return end
+    if type(e)~='table' or not validId(e.id) then return end
+    local binding
+    if field and e.fieldSerial==field.serial then
+        binding,field=field,nil
+    end
+    if e.verb~='strike' or attempts:get(e.id) then return end
     attempts:set(e.id,true)
     if job then return end
-    local binding=closed
-    closed=nil
+    if e.fieldSerial==nil then binding,closed=closed,nil end
     local now=core.getRealTime()
     job={id=e.id,actor=e.actor,cell=self.cell,start=now,phase='select'}
-    if not binding or now-binding.time>0.75 or binding.actor~=e.actor or binding.cell~=self.cell
+    if not binding or binding.actor~=e.actor or binding.cell~=self.cell
+        or (binding.serial and not fieldReady(binding))
+        or (not binding.serial and now-binding.time>0.75)
         or storage.playerSection('ProjectHarnessResultIds'):get(e.id)~=true
-        or storage.playerSection('SettingsProjectHarnessDialogue'):get('enabled')~=true
+        or settings:get('enabled')~=true
         or e.recordId~='axe' or e.success~=true or not integer(e.grade,-5,5)
         or not integer(e.chance,0,100) or not integer(e.roll,1,100) or e.roll>e.chance then
         return finish('refused')
     end
+    if binding.serial then job.field=binding end
 end
 
 local function sceneError(j)
@@ -203,16 +227,35 @@ local function usable(w)
         and types.Item.itemData(w).condition>0 and rec.reach>0 and rec.reach<=1.5
 end
 
-local function selectAxe(j,bag)
+local function nearbyAxe(cell)
     local item
     for _,obj in ipairs(nearby.items) do
-        if obj:isValid() and obj.enabled and obj.cell==j.cell and not obj.parentContainer
+        if obj:isValid() and obj.enabled and obj.cell==cell and not obj.parentContainer
             and (obj.position-self.position):length()<=150 and axe(obj) then
-            if item then return finish('ambiguous') end
+            if item then return nil,'ambiguous' end
             item=obj
         end
     end
-    if not item then return finish('missing') end
+    if not item then return nil,'missing' end
+    return item
+end
+
+local function bind(d)
+    if type(d)~='table' or not integer(d.serial,1,2147483647) or d.serial<=lastSerial then return end
+    lastSerial,field,closed=d.serial,nil,nil
+    if job or conversation then return end
+    local view={actor=d.actor,serial=d.serial,time=d.issued,cell=self.cell}
+    if not fieldReady(view) then return end
+    local item=nearbyAxe(view.cell)
+    if not item or not usable(item) or item.globalVariable or item.owner.recordId or item.owner.factionId then return end
+    view.item,view.record=item,item.recordId
+    field=view
+end
+
+local function selectAxe(j,bag)
+    local item,reason=nearbyAxe(j.cell)
+    if not item then return finish(reason) end
+    if j.field and (j.field.item~=item or j.field.record~=item.recordId) then return finish('changed_item') end
     if Actor.getStance(self)~=Actor.STANCE.Nothing or Actor.getEquipment(player,right)
         or Actor.getEquipment(player,Actor.EQUIPMENT_SLOT.CarriedLeft)
         or not usable(item) or item.globalVariable or item.owner.recordId or item.owner.factionId
@@ -249,6 +292,7 @@ local function step()
     -- Check partial pickup even if steering, a menu, or another actor now prevents the swing.
     local bag=Actor.inventory(player)
     if j.phase=='pickup' and delivered(j,bag) then j.picked=true end
+    if j.field and (j.cancelled or not fieldReady(j.field)) then return finish('interrupted') end
     if now-j.start>4 then return finish('timeout') end
     -- Unpause is a queued global event. Never act while it is outstanding.
     if j.phase=='select' and not ui.getMode() and core.isWorldPaused() and now-j.start<0.25 then return end
@@ -301,6 +345,7 @@ end
 return {
     eventHandlers={
         UiModeChanged=mode,
+        ProjectHarnessFieldBind=bind,
         ProjectHarnessCheck=check,
         ProjectHarnessStrikeReady=function(e)
             if job and job.phase=='draw' and e.actor==job.actor and e.id==job.id then job.observer=true end
@@ -313,8 +358,9 @@ return {
         end,
     },
     engineHandlers={
-        onLoad=function() conversation,closed,job=nil,nil,nil end,
+        onLoad=function() conversation,closed,field,job=nil,nil,nil,nil end,
         onFrame=function()
+            if field and not fieldReady(field) then field=nil end
             if job and not pcall(step) and job then finish('unavailable') end
         end,
     },

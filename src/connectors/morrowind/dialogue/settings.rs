@@ -73,6 +73,7 @@ impl Facts {
 
 #[derive(Clone, Eq, PartialEq)]
 pub(super) struct Settings {
+    pub(super) field: bool,
     pub(super) observations: Option<super::witness::Observations>,
     pub(super) facts: Option<Facts>,
     pub(super) axes: Option<u8>,
@@ -176,6 +177,7 @@ impl Settings {
         }
         Some(Self {
             facts,
+            field: false,
             observations: None,
             axes: None,
             outfit: None,

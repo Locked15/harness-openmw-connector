@@ -1,4 +1,4 @@
--- Only a parsed, successful bracketed attempt committed on normal dialogue exit.
+-- Only a parsed, successful attempt on normal dialogue exit or after a field confirmation.
 -- The engine's activation handlers own the transfer, crime and witness checks.
 local core = require('openmw.core')
 local camera = require('openmw.camera')
@@ -6,6 +6,7 @@ local nearby = require('openmw.nearby')
 local self = require('openmw.self')
 local types = require('openmw.types')
 local ui = require('openmw.interfaces').UI
+local widgets = require('openmw.ui')
 local util = require('openmw.util')
 local storage = require('openmw.storage')
 local checks = require('scripts.project_harness.checks')
@@ -18,6 +19,7 @@ local allowed = {
     ingred_shalk_resin_01=true, ingred_corkbulb_root_01=true,
 }
 local scene, closed, pending
+local field,lastSerial=nil,0
 
 local function report(e, status)
     local result = {
@@ -47,7 +49,7 @@ end
 
 local function changed(data)
     local previous=scene
-    scene,closed=nil,nil
+    scene,closed,field=nil,nil,nil
     if pending and not pending.started then
         local cancelled=pending
         pending=nil
@@ -67,22 +69,55 @@ local function integer(x,low,high)
     return type(x)=='number' and x>=low and x<=high and x==math.floor(x)
 end
 
+local function fieldReady(view)
+    local now=core.getRealTime()
+    if type(view.at)~='number' or not (now>=view.at and now-view.at<8)
+        or settings:get('enabled')~=true or settings:get('field_enabled')~=true
+        or not self:isActive() or ui.getMode() or core.isWorldPaused() or widgets.getCursorVisible()
+        or self.cell~=view.cell then return false end
+    local ok,paired=pcall(checks.pair,view.actor,self.object,220)
+    if not ok or not paired then return false end
+    local focus=camera.getFocusRay()
+    return focus and focus.hitObject==view.actor
+end
+
+local function safe(item,actor)
+    if not types.Ingredient.objectIsInstance(item) or item.count~=1 or item.globalVariable
+        or item.owner.factionId or item.owner.recordId~=actor.recordId then return false end
+    local record=types.Ingredient.record(item)
+    return record and (not record.mwscript or record.mwscript=='')
+end
+
+local function bind(d)
+    if type(d)~='table' or not integer(d.serial,1,2147483647) or d.serial<=lastSerial then return end
+    lastSerial,field,closed=d.serial,nil,nil
+    if pending or scene then return end
+    local view={actor=d.actor,serial=d.serial,at=d.issued,cell=self.cell}
+    if not fieldReady(view) then return end
+    view.items=candidates()
+    for record,item in pairs(view.items) do
+        if item and not safe(item,view.actor) then view.items[record]=nil end
+    end
+    field=view
+end
+
 local function check(e)
-    if type(e)~='table' or e.verb~='theft' or type(e.id)~='string' or #e.id>20
-        or not e.id:match('^[1-9]%d*$') or processed:get(e.id) then return end
+    if type(e)~='table' or type(e.id)~='string' or #e.id>20 or not e.id:match('^[1-9]%d*$') then return end
+    local view
+    if field and e.fieldSerial==field.serial then view,field=field,nil end
+    if e.verb~='theft' or processed:get(e.id) then return end
     -- Retire a known result even on failure. Never retry activation after a load.
     if history:get(e.id)~=true then return report({id=e.id},'refused') end
     processed:set(e.id,true)
-    local view=closed
-    closed=nil
-    if not view or pending or view.actor~=e.actor
+    if e.fieldSerial==nil then view,closed=closed,nil end
+    if not view or pending or view.actor~=e.actor or (view.serial and not fieldReady(view))
         or not allowed[e.recordId] or not integer(e.grade,-5,5)
         or not integer(e.chance,0,100) or not integer(e.roll,1,100)
         or e.success~=true or e.roll>e.chance then
         return report({id=e.id},'refused')
     end
     pending={id=e.id, actor=e.actor, recordId=e.recordId, cell=view.cell,
-        original=view.items[e.recordId], at=view.at}
+        original=view.items[e.recordId], at=view.at, serial=view.serial}
 end
 
 -- Rendering queries must run onFrame. Use both the actual camera frustum
@@ -111,7 +146,8 @@ local function count(e)
 end
 
 local function activate(e)
-    if core.getRealTime()-e.at>0.75 or ui.getMode() or not self:isActive()
+    if (e.serial and not fieldReady(e)) or (not e.serial and core.getRealTime()-e.at>0.75)
+        or ui.getMode() or not self:isActive()
         or self.cell~=e.cell or settings:get('enabled')~=true
         or not checks.pair(e.actor,self.object,220) then return 'refused' end
     if core.isWorldPaused() then return end
@@ -122,11 +158,7 @@ local function activate(e)
     local item=candidates()[e.recordId]
     if item==false or e.original==false then return 'ambiguous' end
     if not item or not e.original then return 'missing' end
-    if item~=e.original or not types.Ingredient.objectIsInstance(item)
-        or item.count~=1 or item.globalVariable or item.owner.factionId
-        or item.owner.recordId~=e.actor.recordId then return 'refused' end
-    local record=types.Ingredient.record(item)
-    if not record or (record.mwscript and record.mwscript~='') then return 'refused' end
+    if item~=e.original or not safe(item,e.actor) then return 'refused' end
     if not visible(item) then return 'missing' end
     e.itemId=item.id
     e.initial=count(e)
@@ -160,6 +192,7 @@ local function observe(e)
 end
 
 local function frame()
+    if field and not fieldReady(field) then field=nil end
     if closed and core.getRealTime()-closed.at>0.75 then closed=nil end
     local e=pending
     if not e then return end
@@ -172,6 +205,6 @@ local function frame()
 end
 
 return {
-    eventHandlers={ProjectHarnessCheck=check, UiModeChanged=changed},
-    engineHandlers={onFrame=frame,onLoad=function() scene,closed,pending=nil,nil,nil end},
+    eventHandlers={ProjectHarnessCheck=check, UiModeChanged=changed, ProjectHarnessFieldBind=bind},
+    engineHandlers={onFrame=frame,onLoad=function() scene,closed,field,pending=nil,nil,nil,nil end},
 }

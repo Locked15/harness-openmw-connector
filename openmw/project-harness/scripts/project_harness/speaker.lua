@@ -7,6 +7,9 @@ local section = storage.playerSection('ProjectHarnessSpeaker')
 section:setLifeTime(storage.LIFE_TIME.GameSession)
 local actor, cell, suspended, sink
 local book=require('scripts.project_harness.journal').new()
+local channel=require('scripts.project_harness.field_channel')
+local recent=require('scripts.project_harness.journal').new()
+local editor,pending,launch,permit,last
 local options=storage.playerSection('SettingsProjectHarnessDialogue')
 local function remember() return options:get('remember')==true end
 local records=require('scripts.project_harness.observations').new()
@@ -60,6 +63,8 @@ local function report(result, status)
 end
 
 local function clear()
+    if pending then pending=nil; section:set('fieldReply',nil) end
+    if permit then permit.widget:destroy(); permit=nil end
     if sink then sink:destroy(); sink=nil end
     if widget then widget:destroy(); widget=nil end
     if context then context:destroy(); context=nil end
@@ -196,6 +201,13 @@ local function availability(data)
     local snapshot=section:getCopy('current')
     local ok, facts=pcall(checks.facts,actor,self.object,data.busy)
     if ok and snapshot then
+        if scene.field then
+            if not pending or pending.ready or ui.getMode() or pending.actor~=actor then return end
+            local name=types.NPC.record(actor).name
+            if type(name)~='string' or not name:find('%S') or name:find('[%c#]') or #name>512 then return end
+            pending.name,pending.ready=name,true
+            snapshot.field={actor=name,query=pending.query}
+        end
         snapshot.facts=facts
         local observed,details=pcall(visibleScene,self.object)
         if observed then snapshot.details=details end
@@ -212,6 +224,7 @@ local function commit()
             report(r,'expired')
         else
             r.actor=actor
+            if scene.field then r.fieldSerial=scene.serial end
             self.object:sendEvent('ProjectHarnessCheck',r)
             if r.verb~='theft' and r.verb~='strike' then
                 actor:sendEvent('ProjectHarnessApply',{player=self.object,token=scene.token,
@@ -232,8 +245,158 @@ local function conversation()
     return {serial=last+1,instance=id}
 end
 
+local function describe(identity,field)
+    local player = self.object
+    local ok, balmora = pcall(route)
+    -- Freeze the export for the lifetime of this dialogue. A new answer
+    -- must never make MENU invalidate a follow-up that is already in flight.
+    local backlog
+    if identity and remember() and eligible() then backlog=book:export(actor,identity.serial) end
+    if field and not remember() then backlog=recent:export(actor,identity.serial) end
+    section:set('current', {
+        conversation=identity,backlog=backlog,
+        observations=identity and witnessing() and records:export(actor,identity.serial) or nil,
+        speech=integer(function() return types.NPC.stats.skills.speechcraft(player).modified end),
+        personality=integer(function() return types.Actor.stats.attributes.personality(player).modified end),
+        reputation=integer(function() return types.NPC.stats.reputation(player).current end, 0),
+        disposition=integer(function() return types.NPC.getDisposition(actor,player) end, 50),
+        balmora=ok and balmora or false,
+    })
+end
+
+local function enabled()
+    return options:get('enabled')==true and options:get('field_enabled')==true
+end
+
+local function notice(key)
+    widgets.showMessage(core.l10n('ProjectHarness')(key))
+end
+
+local function aiming(npc)
+    local ray=require('openmw.camera').getFocusRay()
+    return not ui.getMode() and not core.isWorldPaused() and self:isActive()
+        and checks.pair(npc,self.object,220) and ray and ray.hitObject==npc
+end
+
+local function deliver(text,npc)
+    if not enabled() or pending or launch or scene or not aiming(npc) then return end
+    actor,cell=npc,self.cell
+    local id=conversation()
+    if not id then clear(); return notice('field_unavailable') end
+    local now=core.getRealTime()
+    if not last or last.actor~=actor or last.cell~=cell or last.untilTime<=now or remember() then
+        recent:load(nil)
+        last=nil
+    end
+    sequence=sequence+1
+    scene={token=sequence,items={},serial=id.serial,field=true}
+    pending={actor=actor,cell=cell,instance=id.instance,record=actor.recordId,query=text,
+        serial=id.serial,deadline=now+7.5,action=text:sub(1,1)=='[',save=remember()}
+    section:set('fieldReply',nil)
+    describe(id,true)
+    if pending.action then
+        self.object:sendEvent('ProjectHarnessFieldBind',{actor=actor,serial=id.serial,issued=now})
+    end
+    actor:sendEvent('ProjectHarnessProbe',{player=self.object,token=scene.token})
+end
+
+local function canOffer(p,kind)
+    local npc=p.actor
+    if not enabled() or not aiming(npc) or self.cell~=p.cell or npc.id~=p.instance
+        or npc.recordId~=p.record or self.controls.sneak or not types.Actor.canMove(self.object)
+        or types.Actor.getStance(self.object)~=types.Actor.STANCE.Nothing then return false end
+    local services=types.NPC.record(npc).servicesOffered
+    return (kind=='barter' and services.Barter) or (kind=='travel' and services.Travel)
+end
+
+local function confirm(p,r)
+    local deadline=core.getRealTime()+15
+    local function yes()
+        if core.getRealTime()>=deadline or scene or launch or not canOffer(p,r.offer) then
+            return notice('field_unavailable')
+        end
+        launch={actor=p.actor,cell=p.cell,instance=p.instance,record=p.record,
+            id=r.id,kind=r.offer,deadline=core.getRealTime()+2}
+        p.actor:activateBy(self)
+    end
+    if p.action or not canOffer(p,r.offer) or not editor.confirm(p.actor,r.text,yes) then
+        notice('field_unavailable')
+    end
+end
+
+local function updateField()
+    local p,now=pending,core.getRealTime()
+    if now>=p.deadline then clear(); return notice('field_timeout') end
+    if not enabled() or not eligible() or not aiming(p.actor) or actor~=p.actor
+        or cell~=p.cell or actor.id~=p.instance or actor.recordId~=p.record or p.save~=remember() then
+        clear(); return notice('field_lost')
+    end
+    if not p.ready then return end
+    local frame=section:getCopy('fieldReply')
+    if not frame then return end
+    local r=channel.reply(frame,p.serial,p.instance)
+    if not r or history:get(r.id) then clear(); return notice('field_unavailable') end
+    history:set(r.id,true)
+    if r.offer then clear(); return confirm(p,r) end
+    if r.payload~='' then
+        local check=checks.parse(r.payload)
+        if not check or check.id~=r.id or p.action~=(check.verb=='strike' or check.verb=='theft') then
+            clear(); return notice('field_unavailable')
+        end
+        scene.items[1]={text=r.payload,time=now}
+    end
+    widgets.showMessage(p.name..' — '..r.text)
+    if r.payload=='' and not p.action then
+        local target=p.save and book or recent
+        target:append(actor,channel.journal(p.query,r))
+        if not p.save then last={actor=actor,cell=cell,untilTime=now+60} end
+    end
+    commit()
+    clear()
+end
+
+local function keyPress(key)
+    local keys=require('openmw.input').KEY
+    if pending or launch then
+        if key.code==keys.Escape then launch=nil; clear()
+        elseif key.code==keys.H then notice('field_pending') end
+        return
+    end
+    if not enabled() or (key.code~=keys.H and not (editor and editor.isOpen())) then return end
+    if not editor then
+        editor=require('scripts.project_harness.field_editor')
+        editor.init(deliver)
+    end
+    editor.onKeyPress(key)
+end
+
+local function fieldFrame()
+    if editor and editor.isOpen() then
+        if enabled() then editor.onFrame() else editor.close() end
+    end
+    if last and (last.untilTime<=core.getRealTime() or self.cell~=last.cell or not enabled()) then
+        recent:load(nil); last=nil
+    end
+    if launch and (not enabled() or core.getRealTime()>=launch.deadline or self.cell~=launch.cell) then
+        launch=nil; notice('field_unavailable')
+    end
+    if permit and (not enabled() or core.getRealTime()>=permit.deadline) then
+        permit.widget:destroy(); permit=nil
+    end
+    if pending then updateField() end
+end
+
+local function abortField()
+    launch=nil
+    if pending then clear() end
+    if editor then editor.close() end
+    notice('field_unavailable')
+end
+
 local function changed(data)
-    if scene and data.oldMode=='Dialogue' and not data.newMode then commit() end
+    local intent=launch
+    launch=nil
+    if scene and not scene.field and data.oldMode=='Dialogue' and not data.newMode then commit() end
     local previous, oldCell, travel = actor, cell, suspended
     clear()
     if data.newMode == 'Travel' and data.oldMode == 'Dialogue' and previous
@@ -245,23 +408,19 @@ local function changed(data)
     actor, cell = data.arg, self.cell
     if not actor and data.oldMode == 'Travel' and travel then actor, cell = previous, oldCell end
     if not valid() then return clear() end
-    local player = self.object
-    local ok, balmora = pcall(route)
-    -- Freeze the export for the lifetime of this dialogue. A new answer
-    -- must never make MENU invalidate a follow-up that is already in flight.
-    local identity=conversation()
-    local backlog
-    if identity and remember() and eligible() then backlog=book:export(actor,identity.serial) end
-    section:set('current', {
-        conversation=identity,backlog=backlog,
-        observations=identity and witnessing() and records:export(actor,identity.serial) or nil,
-        speech=integer(function() return types.NPC.stats.skills.speechcraft(player).modified end),
-        personality=integer(function() return types.Actor.stats.attributes.personality(player).modified end),
-        reputation=integer(function() return types.NPC.stats.reputation(player).current end, 0),
-        disposition=integer(function() return types.NPC.getDisposition(actor,player) end, 50),
-        balmora=ok and balmora or false,
-    })
-    pcall(open)
+    recent:load(nil); last=nil
+    local id=conversation()
+    describe(id,false)
+    if not pcall(open) or not scene then return end
+    if intent and id and not data.oldMode and core.getRealTime()<intent.deadline and enabled()
+        and actor==intent.actor and cell==intent.cell and actor.id==intent.instance
+        and actor.recordId==intent.record then
+        permit={deadline=intent.deadline,widget=widgets.create{
+            type=widgets.TYPE.Widget,layer='Windows',
+            name=string.format('OMWSE_Permit_v1_%s_%d_%s',intent.id,id.serial,intent.kind),
+            props={visible=false,ignorePointerEvents=true},
+        }}
+    end
 end
 
 -- Always report the observed outcome, including a partial pickup or a miss.
@@ -293,7 +452,12 @@ return {
         DialogueResponse=function(d) pcall(response,d) end, ProjectHarnessAvailability=availability, UiModeChanged=function(data)
         if not pcall(changed, data) then clear() end
     end},
-    engineHandlers={onLoad=function(data)
+    engineHandlers={onKeyPress=function(key)
+        if not pcall(keyPress,key) then abortField() end
+    end, onLoad=function(data)
+        launch,last=nil,nil
+        recent:load(nil)
+        if editor then editor.onLoad() end
         clear()
         lastHit,loaded,lastTheft={},core.getRealTime(),nil
         local saved=remember() and type(data)=='table' and data or nil
@@ -306,6 +470,7 @@ return {
             return book:save()
         end
     end, onFrame=function()
+        if (editor or pending or launch or permit) and not pcall(fieldFrame) then abortField() end
         if sink and not remember() then sink:destroy(); sink=nil end
         if actor and not suspended and ui.getMode() == 'Dialogue' and not valid() then clear() end
     end},

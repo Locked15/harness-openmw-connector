@@ -277,3 +277,132 @@ script.engineHandlers.onLoad(slot[2])
 start(14,'61,62')
 close()
 print('Project Harness settings passed')
+
+-- Exercise the full PLAYER/MENU handshake, including actual hidden widget names.
+local target,probe,submit,accept,shown=npc
+local activated,applied,checked,bound=0,0
+local engine=script.engineHandlers
+local own=package.loaded['openmw.self']
+own.isActive=function() return true end
+own.controls={sneak=false}
+local system=package.loaded['openmw.core']
+system.isWorldPaused=function() return false end
+system.l10n=function() return function(k) return k=='languageCode' and 'en' or k end end
+package.loaded['openmw.input']={KEY={H=11,Escape=41}}
+package.loaded['openmw.camera']={getFocusRay=function() return {hitObject=target} end}
+package.loaded['scripts.project_harness.field_editor']={
+    init=function(cb) submit=cb end, onKeyPress=function() end, isOpen=function() return false end,
+    close=function() accept=nil end, onLoad=function() accept=nil end,
+    confirm=function(o,q,f) assert(o==npc and q=='Y?'); accept=f; return true end,
+}
+assets.showMessage=function(t) shown=t end
+local services=setmetatable({Barter=true,Travel=true},{__index=function() return false end})
+types.NPC.record=function() return {name='Trader',class='trader',servicesOffered=services,travelDestinations={}} end
+types.Actor.canMove=function() return true end
+types.Actor.STANCE={Nothing=0}
+types.Actor.getStance=function() return 0 end
+local function skill() return {modified=40} end
+types.NPC.stats.skills.speechcraft=skill
+types.NPC.stats.skills.sneak=skill
+types.Actor.stats.attributes.intelligence=skill
+sections.ProjectHarnessResultIds.callback=function() end
+function npc:activateBy(who) assert(who==own); activated=activated+1 end
+function npc:sendEvent(event,d)
+    if event=='ProjectHarnessProbe' then probe=d.token
+    elseif event=='ProjectHarnessApply' then assert(d.token==probe); applied=applied+1
+    else error(event) end
+end
+function player:sendEvent(event,d)
+    if event=='ProjectHarnessFieldBind' then bound=d.serial
+    elseif event=='ProjectHarnessCheck' then checked=d
+    else error(event) end
+end
+registered.remember:set('remember',false)
+engine.onKeyPress{code=11}
+assert(submit)
+local function hex(s) return (s:gsub('.',function(c) return string.format('%02x',c:byte()) end)) end
+local function request(q)
+    shown,checked,bound,accept=nil,nil,nil,nil
+    submit(q,npc)
+    frame(.03)
+    assert(not next(sinks))
+    local current=sections.ProjectHarnessSpeaker:getCopy('current')
+    local serial=current.conversation.serial
+    local ready=script.eventHandlers.ProjectHarnessAvailability
+    ready{actor=npc,token=probe-1,busy=false}
+    frame(.03)
+    assert(not next(sinks))
+    ready{actor=npc,token=probe,busy=false}
+    frame(.03)
+    local name='OMWSE_Field_v1_'..serial..'_'..hex('Trader')..'_'..hex(q)..'_'..root.name:match('^OMWSE_Dialogue_v1_(.*)$')
+    return assert(sinks[name],name).events.textChanged,serial,current.backlog
+end
+local function reply(cb,id,msg,payload)
+    cb(id..' '..hex(msg)..' '..hex(payload or ''))
+    engine.onFrame()
+    frame(.03)
+    assert(not next(sinks))
+end
+local old=request('A')
+reply(old,20,'B')
+assert(shown=='Trader — B' and engine.onSave()==nil)
+local nextTurn,_,backlog=request('More?')
+assert(backlog:match(':41,42$'))
+old('20 43 ')
+assert(not sections.ProjectHarnessSpeaker:getCopy('fieldReply'))
+reply(nextTurn,21,'Fine')
+local offer=request('Show me your goods')
+reply(offer,22,'Y?','22 offer barter')
+assert(accept and activated==0)
+accept()
+assert(activated==1 and not next(sinks))
+mode='Dialogue'
+script.eventHandlers.UiModeChanged{newMode=mode,arg=npc}
+local serial=sections.ProjectHarnessSpeaker:get('serial')
+assert(sinks['OMWSE_Permit_v1_22_'..serial..'_barter'])
+close()
+offer=request('Show me your goods')
+reply(offer,23,'Y?','23 offer barter')
+services.Barter=false
+accept()
+assert(activated==1 and shown=='field_unavailable')
+services.Barter=true
+offer=request('Can I get a ride?')
+reply(offer,24,'Y?','24 offer travel')
+clock=clock+16
+accept()
+assert(activated==1)
+local speech=request('I take your cup')
+reply(speech,25,'No','25 theft 1 50 2 misc_com_wood_cup_01')
+assert(not checked and shown=='field_unavailable')
+local cmd,id=request('[I take your cup]')
+assert(bound==id)
+reply(cmd,26,'Try','26 theft 1 50 2 misc_com_wood_cup_01')
+assert(checked and checked.fieldSerial==bound and applied==0)
+reply(request('You fool!'),27,'Stop','27 taunt 1 50 1')
+assert(applied==1 and checked.verb=='taunt')
+reply(request('You fool!'),27,'Stop','27 taunt 1 50 1')
+assert(applied==1 and not checked)
+local stale=request('A')
+target=blind
+reply(stale,28,'No')
+assert(shown=='field_lost')
+target=npc
+stale=request('B')
+clock=clock+8
+reply(stale,29,'No')
+assert(shown=='field_timeout')
+stale=request('C')
+engine.onLoad()
+frame(.03)
+reply(stale,30,'No')
+assert(not shown and not next(sinks))
+stale=request('D')
+engine.onKeyPress{code=41}
+frame(.03)
+reply(stale,31,'No')
+assert(not shown)
+registered.field_enabled:set('field_enabled',false)
+submit('E',npc)
+assert(not sections.ProjectHarnessSpeaker:getCopy('current'))
+print('Field dialogue handoff and actor-bound cancellation passed')
