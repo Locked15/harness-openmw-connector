@@ -56,6 +56,34 @@ fn names_preserved(source: &str, other: &str, glossary: &[&str]) -> bool {
     })
 }
 
+fn denied(words: &str) -> bool {
+    locale::mentions(words, "guard.negative") || locale::mentions(words, "rewrite.denial")
+}
+
+// Do not let a paraphrase move an exception from one rule to another.
+// Unknown or ambiguous renderings leave the clickable original intact.
+fn preserves_rules(info: &str, text: &str) -> bool {
+    let source = locale::normalize(info);
+    if !denied(&source) && !locale::mentions(&source, "rewrite.fact.defense") {
+        return true;
+    }
+    let rules = |line: &str| {
+        let mut result = std::collections::BTreeSet::new();
+        for clause in line.split(['.', '!', '?', ';', '…']) {
+            let words = locale::normalize(clause);
+            let exception = locale::mentions(&words, "rewrite.exception")
+                && locale::mentions(&words, "rewrite.fact.defense");
+            for rule in locale::keys("rewrite.rule.") {
+                if locale::mentions(&words, rule) {
+                    result.insert((rule, exception, denied(&words) || exception));
+                }
+            }
+        }
+        result
+    };
+    rules(info) == rules(text)
+}
+
 pub(super) fn grounded(job: &Job, text: &str) -> bool {
     let Some(info) = visible(&job.request.original) else {
         return false;
@@ -66,14 +94,15 @@ pub(super) fn grounded(job: &Job, text: &str) -> bool {
         || source.is_empty()
         || !language::accepts(job.english, text)
         || text.contains(['*', '|', '/', '\\'])
-        || text
-            .split_once(':')
-            .is_some_and(|(label, _)| !label.ends_with(|c: char| c.is_ascii_digit()))
+        || text.split_once(':').is_some_and(|(label, _)| {
+            label.split_whitespace().count() <= 4 && !label.ends_with(|c: char| c.is_ascii_digit())
+        })
         || contains(&reply, &source)
         || numbers(&info) != numbers(text)
+        || denied(&source) != denied(&reply)
+        || !preserves_rules(&info, text)
         || locale::mentions(&reply, "rewrite.meta")
         || locale::keys("rewrite.fact.")
-            .chain(["guard.negative"])
             .any(|k| locale::mentions(&source, k) != locale::mentions(&reply, k))
         || locale::keys("offer.")
             .chain(["advice.unsupported", "advice.confession"])
@@ -402,6 +431,29 @@ mod tests {
             "За порядком в Империи следит Имперский легион."
         ));
         assert!(!lines::valid(&j, "За порядком в Империи следит гильдия."));
+    }
+
+    #[test]
+    fn one_exception_does_not_apply_to_every_prohibition() {
+        let mut job = Job::new(request("rewrite", "Which rules apply?", &[]), true);
+        job.request.original="Do not steal. Do not fight. Do not kill except in self-defense. If arrested, you choose fines or hard labor.".into();
+        assert!(lines::valid(
+            &job,
+            "Theft and fighting are forbidden. Killing is allowed only in self-defense. Should you be arrested, choose between a fine and hard labor."
+        ));
+        for bad in [
+            "Theft, fighting and killing are forbidden unless in self-defense. If arrested, choose fines or hard labor.",
+            "Steal freely. Never fight. Only kill in self-defense. If arrested, choose fines or hard labor.",
+            "Theft and fighting are illegal. Never kill except in self-defense. If arrested, pay a fine or face hard labor.",
+            "Theft and fighting are illegal. Never kill except in self-defense. If arrested, choose a fine.",
+        ] {
+            assert!(!lines::valid(&job, bad), "{bad}");
+        }
+        job.english = false;
+        assert!(lines::valid(
+            &job,
+            "Кражи и драки запрещены. Убивать можно лишь при самообороне. Если попадешься, выбирай штраф или каторгу."
+        ));
     }
 
     #[test]
