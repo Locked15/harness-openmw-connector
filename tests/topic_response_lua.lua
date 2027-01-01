@@ -17,23 +17,16 @@ local function section(id)
 end
 local options=section('SettingsProjectHarnessDialogue')
 options.enabled,options.rewrite,options.draft,options.hover=true,true,false,false
-local mode,marker,inbox,ack
-local history,clock,language={},5,'en'
+local mode,marker,inbox,ack,style
+local history,clock={},5
 local function hex(s) return (s:gsub('.',function(c) return string.format('%02x',c:byte()) end)) end
-local function translate(k,args)
-    for line in io.lines('openmw/project-harness/l10n/ProjectHarness/'..language..'.yaml') do
-        local text=line:match('^'..k..': "(.*)"$')
-        if text then return (text:gsub('{(%w+)}',args)) end
-    end
-    error(k)
-end
 local chosen={id='42',text='Hello!'}
 local topics={town={infos={{id='1',text='Other answer'},chosen}},
     ['info refusal']={infos={{id='2',text='Go away.'}}}}
 package.loaded['openmw.interfaces']={UI={getMode=function() return mode end}}
 package.loaded['openmw.self']={object=pc,cell=cell}
 package.loaded['openmw.core']={getRealTime=function() return clock end,
-    l10n=function() return translate end,dialogue={topic={records=topics}},
+    dialogue={topic={records=topics}},
     factions={records={guild={name='Guild',ranks={{name='Novice'},{name='Master'}}}}}}
 package.loaded['openmw.types']={
     Actor={isDead=function() return false end},
@@ -49,7 +42,11 @@ package.loaded['openmw.ui']={
         history[#history+1]=text
     end,
     TYPE={Widget=1,TextEdit=2},create=function(w)
-    if w.name:find('^OMWSE_Shown_v1_') then
+    if w.name:find('^OMWSE_Style_v1_') then
+        assert(not style and w.props.ignorePointerEvents and not w.props.visible)
+        style=w.name
+        return {destroy=function() assert(style==w.name); style=nil end}
+    elseif w.name:find('^OMWSE_Shown_v1_') then
         assert(not ack); ack=w.name
         return {destroy=function() assert(ack==w.name); ack=nil end}
     elseif w.name:find('^OMWSE_History_v1_') then
@@ -79,6 +76,13 @@ local function response(id,who,kind)
 end
 change('Dialogue')
 check(1,0,'')
+assert(style=='OMWSE_Style_v1_1_00')
+for _,flags in ipairs({'01','11','10','00'}) do
+    options.explicit_topic=flags:sub(1,1)=='1'
+    options.italic_player=flags:sub(2,2)=='1'
+    tick()
+    assert(style=='OMWSE_Style_v1_1_'..flags and #history==0 and not ack)
+end
 response(nil,other)
 response(nil,nil,'greeting')
 options.rewrite=false
@@ -114,7 +118,7 @@ expect('%pcname')
 expect(string.rep('x',2048),string.rep('x',2048))
 change(nil)
 response()
-assert(not marker)
+assert(not marker and not style)
 change('Dialogue')
 check(2,0,'')
 print('Topic reference checks passed.')
@@ -130,28 +134,27 @@ pc.record.name='Player'
 chosen.text='Here is the guild.'
 local q,r='1798798668956980000','1798798668956980001'
 send('q',q,q,'Where is the guild?')
-assert(ack=='OMWSE_Shown_v1_2_'..q..'_q' and history[1]=='You — Where is the guild?')
+assert(ack=='OMWSE_Shown_v1_2_'..q..'_q' and history[1]=='Where is the guild?')
 send('r',r,q,'Too soon')
 assert(#history==1)
 response()
 check(2,1,chosen.text)
 send('r',r,q,'Here, traveler.')
-assert(history[2]=='Сэм — Here, traveler.' and ack=='OMWSE_Shown_v1_2_'..r..'_r')
+assert(history[2]=='Here, traveler.' and ack=='OMWSE_Shown_v1_2_'..r..'_r')
 send('r',r,q,'Replay')
 send('q',q,q,'Replay')
 assert(#history==2)
 local saved=script.engineHandlers.onSave()
 assert(saved[2][4]=='Where is the guild?' and saved[2][5]=='Here, traveler.')
-language='ru'
 options.remember=false
 options.rewrite=false
 send('q','1798798668956980002','1798798668956980002','Добрый день')
 local id='1798798668956980002'
 response()
 send('r','1798798668956980003',id,'Лишнее')
-assert(#history==3 and history[3]=='Вы — Добрый день')
+assert(#history==3 and history[3]=='Добрый день')
 send('a',id,id,'Добрый день, путник.')
-assert(history[4]=='Сэм — Добрый день, путник.' and not script.engineHandlers.onSave())
+assert(history[4]=='Добрый день, путник.' and not script.engineHandlers.onSave())
 send('a',id,id,'Ещё раз')
 send('q','1798798668956980004','1798798668956980004','[беру хлеб]')
 send('a','1798798668956980004','1798798668956980004','Ты медлишь.')
