@@ -1,27 +1,15 @@
-# Zdo RPG AI
+# Harness OpenMW Connector
 
-System to make NPCs in the RPG alive.
+Коннектор связывает [ядро Harness](https://github.com/Locked15/project-harness/tree/develop) с Morrowind в OpenMW. Здесь находятся клиент Rust, игровые правила, скрипты Lua и патч движка для расширенного диалога. Для штатного OpenMW предусмотрен отдельный [текстовый канал OMWSE](https://github.com/Locked15/omwse/tree/develop).
 
-![Screenshot](./doc/screenshot.jpg)
+## Быстрый старт
 
-This is evolution of https://github.com/drzdo/immersive_morrowind_llm_ai
+Для установки поверх OpenMW используй библиотеку из [Проверка OMWSE на штатном OpenMW](docs/operations/omwse.md).
 
-Right now this mod is primarily focused on Morrowind. But I would like to keep it extandable for other games as well.
+Из корня коннектора со стабильным Rust выполни `cargo run --locked --features dev-cli -- replay`. При первой сборке Cargo загрузит зависимости, включая зафиксированную в `Cargo.lock` ревизию ядра. Клонировать ядро отдельно для этой команды не требуется.
 
-# Instructions
+Эмулятор воспроизведёт один ход без игры, ключей и микрофона. В выводе ожидай одну команду `SayMp3File` для `demo_merchant` и `pending=0`. Вместо озвучки используется тишина. Процесс завершится сам.
 
-Server:
+[Документация коннектора OpenMW](docs/README.md) · [Разговор в игре](docs/operations/voice.md) · [Происхождение кода](docs/reference/origins.md) · [GNU GPL v3](LICENSE)
 
-```sh
-dotnet run --project src/ZdoRpgAi.Server.Console -- --config .tmp/server-config.yaml
-```
-
-Client:
-
-```sh
-dotnet run --project src/ZdoRpgAi.Client.Console -- --config .tmp/client-config.yaml
-```
-
-Game mods:
-
-- Morrowind OpenMW https://github.com/drzdo/zdo-rpg-ai-openmw-mod
+Основано на Zdo RPG AI Дмитрия Зганяйко. Изменения Project Harness от 31.12.2026 включают Rust-клиент, адаптацию Lua и документацию.

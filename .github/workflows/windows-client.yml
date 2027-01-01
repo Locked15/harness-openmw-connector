@@ -1,0 +1,24 @@
+name: Windows client
+on:
+  pull_request:
+    branches: [develop]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  client:
+    name: Portable client
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: ./scripts/build_portable.ps1
+        shell: pwsh
+      - uses: actions/upload-artifact@v6
+        with:
+          name: harness-client-${{ github.sha }}
+          path: target/portable/
+          if-no-files-found: error
+          retention-days: 7

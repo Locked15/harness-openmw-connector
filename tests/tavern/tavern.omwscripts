@@ -1,0 +1,5 @@
+GLOBAL: scripts/harness_tavern/setup.lua
+PLAYER: scripts/harness_tavern/observe.lua
+NPC: scripts/harness_tavern/actor.lua
+GLOBAL: scripts/harness_tavern/route.lua
+PLAYER: scripts/harness_tavern/steps.lua
