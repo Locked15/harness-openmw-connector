@@ -65,7 +65,11 @@ local function setup()
         end
         if name=='ProjectHarnessResultIds' then return {get=function(_,id)return history[id]end} end
         assert(name=='SettingsProjectHarnessDialogue')
-        return {get=function(_,key)assert(key=='enabled');return enabled end}
+        return {get=function(_,key)if key=='witnesses' then return true end; assert(key=='enabled');return enabled end}
+    end}
+    p['scripts.project_harness.perception']={snapshot=function(player,focus,verb)
+        assert(calls==0 and player==self.object and focus==item and verb=='take')
+        return {{actor=owner,sense='seen'}}
     end}
     p['scripts.project_harness.checks']=nil
     local mod=dofile('openmw/project-harness/scripts/project_harness/theft.lua')
@@ -145,6 +149,7 @@ for _,fine in ipairs({0,5})do
     bounty=bounty+fine
     frame();frame()
     assert(result.executed and result.status=='taken' and result.inventoryDelta==1)
+    assert(result.observers[1].actor==owner and result.observers[1].sense=='seen')
     assert(result.removed and result.itemId==item.id and result.recordId==record)
     assert(result.crimeBefore==6 and result.crimeAfter==6+fine)
     result=nil;check(run);frame()
@@ -159,6 +164,6 @@ for _,effect in ipairs({
     function()self.cell='different' end,
 }) do
     setup();request();effect();clock=3;frame();frame()
-    assert(calls==1 and result.status=='unverified' and not result.executed)
+    assert(calls==1 and result.status=='unverified' and not result.executed and not result.observers)
 end
 print('Player activation and independent transfer checks OK')

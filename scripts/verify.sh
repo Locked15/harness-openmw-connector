@@ -39,6 +39,10 @@ for source in openmw/harness-omwse/scripts/harness_omwse/*.lua tests/omwse/*.lua
 luac -p openmw/project-harness/scripts/project_harness/settings.lua
 lua tests/settings.lua
 lua tests/journal_lua.lua
+lua tests/observations_lua.lua
+lua tests/perception_lua.lua
+lua tests/tavern/simulate.lua
+for file in tests/tavern/scripts/harness_tavern/*.lua; do luac -p "$file"; done
 lua tests/chronicle/simulate.lua
 for file in tests/chronicle/scripts/harness_chronicle/*.lua; do luac -p "$file"; done
 for file in openmw/project-harness/scripts/project_harness/*.lua; do luac -p "$file"; done

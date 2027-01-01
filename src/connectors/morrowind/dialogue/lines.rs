@@ -68,11 +68,23 @@ fn invitation(job: &Job, text: &str) -> bool {
     true
 }
 
+fn reserved(job: &Job) -> bool {
+    job.native
+        && job
+            .style
+            .is_some_and(|[_, _, _, disposition]| disposition <= 0)
+}
+
+fn too_familiar(job: &Job, words: &str) -> bool {
+    reserved(job) && locale::mentions(words, "evidence.invitation")
+}
+
 // A topic called "Training" does not make its speaker a trainer. Only
 // service kinds from the current snapshot can support a first-person offer.
 fn grounded(job: &Job, text: &str) -> bool {
     let words = locale::normalize(text);
-    !locale::mentions(&words, "advice.unsupported")
+    !too_familiar(job, &words)
+        && !locale::mentions(&words, "advice.unsupported")
         && !locale::mentions(&words, "advice.confession")
         && locale::keys("offer.").all(|key| {
             !locale::mentions(&words, key)
@@ -180,6 +192,9 @@ fn conversation_facts(job: &Job, data: &mut serde_json::Value) {
     }
     if let Some(name) = preferred_address(job) {
         data["preferred_address"] = json!(name);
+    }
+    if let Some(known) = job.options.as_ref().and_then(|o| o.observations.as_ref()) {
+        data["personal_observations"] = json!(known.context(job.english));
     }
     data["available_services"] = json!(services);
     data["discussion_topics"] = json!(topics);
@@ -368,7 +383,13 @@ pub(super) fn render(provider: &Provider, job: &Job, budget: &mut Budget) -> Ans
         } else {
             locale::text(job.english, "advice.next")
         };
-        format!("{system} {} {focus}", scene_hint(job))
+        let limits = locale::text(job.english, "evidence.prompt");
+        let focus = if reserved(job) {
+            locale::text(job.english, "evidence.reserved")
+        } else {
+            focus
+        };
+        format!("{system} {} {focus} {limits}", scene_hint(job))
     } else if invitation.is_empty() {
         system
     } else {
@@ -447,6 +468,15 @@ pub(super) fn render(provider: &Provider, job: &Job, budget: &mut Budget) -> Ans
             source: "live",
         },
         Ok(line) => {
+            if request.kind == Kind::Ask
+                && job.index.is_none()
+                && too_familiar(job, &locale::normalize(&line))
+            {
+                return Answer {
+                    text: locale::text(job.english, "evidence.rebuff").into(),
+                    source: "disposition",
+                };
+            }
             if !plain(&line) {
                 eprintln!("dialogue fallback=format");
             } else if line.chars().count() > 500 {
@@ -580,6 +610,29 @@ mod tests {
             job.request.query = input.into();
             assert_eq!(preferred_address(&job), None);
         }
+    }
+
+    #[test]
+    fn zero_disposition_rejects_an_invitation_without_implying_guilt() {
+        let mut job = Job::new(
+            request("ask", "What would you advise me to do next?", &[]),
+            true,
+        );
+        job.native = true;
+        job.style = Some([0, 40, 0, 0]);
+        for line in [
+            "Sit down and have a drink with me, Ivybell. We can talk more about Balmora while we're here.",
+            "Выпей со мной, путник.",
+        ] {
+            assert!(!valid(&job, line));
+        }
+        assert!(valid(&job, "I heard a noise. That's all."));
+        assert!(valid(&job, "The innkeeper can sell you a drink."));
+        for lang in [true, false] {
+            assert!(valid(&job, locale::text(lang, "evidence.rebuff")));
+        }
+        job.style = Some([0, 40, 0, 80]);
+        assert!(valid(&job, "Sit down and have a drink with me, Ivybell."));
     }
 
     #[test]

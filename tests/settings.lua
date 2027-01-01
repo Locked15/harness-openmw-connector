@@ -35,7 +35,7 @@ local settings = {
 package.loaded['openmw.storage'] = {playerSection=playerSection,LIFE_TIME={GameSession='session'}}
 package.loaded['openmw.interfaces'] = {Settings=settings, MWUI={templates={}}}
 package.loaded['openmw.async'] = {callback=function(_,f) return f end}
-package.loaded['openmw.core'] = {l10n=function(name)
+package.loaded['openmw.core'] = {getRealTime=function() return 1 end,l10n=function(name)
     assert(name=='ProjectHarness')
     return function(k) assert(k=='languageCode'); return locale end
 end}
@@ -57,7 +57,7 @@ end
 local frame=load()
 local function check(bits, fields)
     local prefix, hex=root.name:match('^OMWSE_Dialogue_v1_([01]+)_([0-9a-f]+)$')
-    assert(bits==prefix and (#fields==19 or #fields==20 or #fields==22))
+    assert(bits==prefix and (#fields==19 or #fields==20 or #fields==22 or #fields==23))
     assert(hex:gsub('..',function(s) return string.char(tonumber(s,16)) end)==table.concat(fields,'|'))
 end
 local values={'auto','','en','','','','','','','','','','','0','0','1','','0',''}
@@ -193,10 +193,13 @@ player.enabled,player.cell,player.isValid=true,cell,npc.isValid
 types.Player={objectIsInstance=function(p) return p==player end}
 npc.position=setmetatable({},{__sub=function() return {length=function() return 30 end} end})
 registered.enabled:set('enabled',true)
-local function start(seq,turns)
+local function start(seq,turns,evidence)
     mode='Dialogue'
     script.eventHandlers.UiModeChanged{newMode=mode,arg=npc}
     values[17],values[20]='9,61,0,50',seq..':30783131'
+    if registered.witnesses:get('witnesses') then
+        values[21],values[22],values[23]='','v1:'..values[20]..':','w1:'..values[20]..':'..(evidence or '')
+    end
     if turns then values[21],values[22]='','v1:'..values[20]..':'..turns end
     frame(.02)
     check('100',values)
@@ -208,7 +211,7 @@ local function close()
     mode=nil
     script.eventHandlers.UiModeChanged{oldMode='Dialogue'}
     assert(not next(sinks))
-    values[21],values[22]=nil,nil
+    values[21],values[22],values[23]=nil,nil,nil
 end
 start(4)
 close()
@@ -237,5 +240,40 @@ assert(script.engineHandlers.onSave()==nil)
 script.engineHandlers.onLoad(slot)
 registered.remember:set('remember',true)
 start(9,'')
+close()
+-- Combat, conversations, loads and the in-game opt-out use the real adapter.
+local blind={id='0x12',recordId='guard',enabled=true,isValid=npc.isValid}
+package.loaded['scripts.project_harness.perception']={
+    snapshot=function() return {{actor=blind,sense='heard'}} end,
+    identifies=function() return true end,
+}
+local clock=2
+package.loaded['openmw.core'].getRealTime=function() return clock end
+local pre=script.engineHandlers.onSave()
+local function hit(time,muted)
+    script.eventHandlers.ProjectHarnessContact{target=npc,at=time,muted=muted}
+end
+hit(2,false)
+hit(2,false)
+local post=script.engineHandlers.onSave()
+assert(post[1]==2 and post[3][2]==1 and #post[3]==4)
+start(10,'','1,hit,victim')
+close()
+clock=3
+hit(3,true)
+assert(script.engineHandlers.onSave()[3][2]==2)
+script.engineHandlers.onLoad(pre)
+hit(3,false)
+start(11,'')
+close()
+script.engineHandlers.onLoad(post)
+start(12,'','1,hit,victim')
+close()
+registered.witnesses:set('witnesses',false)
+start(13,'')
+close()
+assert(script.engineHandlers.onSave()[1]==1)
+script.engineHandlers.onLoad(slot[2])
+start(14,'61,62')
 close()
 print('Project Harness settings passed')

@@ -14,6 +14,7 @@ struct Session {
     pending: Option<Published>,
     // The UI can repeat the same snapshot with every hover. Never replay it.
     validated_export: Option<String>,
+    observations: Option<super::witness::Observations>,
 }
 
 struct Published {
@@ -91,12 +92,23 @@ fn parse(body: &str) -> Option<Envelope<'_>> {
         });
     };
     let raw = decode(hex.strip_suffix('\n').unwrap_or(hex), 16000)?;
+    let (raw, observations) = match raw.split('|').count() {
+        23 => {
+            let (prefix, last) = raw.rsplit_once('|')?;
+            let scope = prefix.split('|').nth(19)?;
+            (
+                prefix,
+                Some(super::witness::Observations::parse(scope, last)?),
+            )
+        }
+        _ => (raw.as_str(), None),
+    };
     let (raw, saved) = match raw.split('|').count() {
         22 => {
             let (base, last) = raw.rsplit_once('|')?;
             (base, Some(last))
         }
-        0..=21 => (raw.as_str(), None),
+        0..=21 => (raw, None),
         _ => return None,
     };
     if raw.len() > 2700 {
@@ -125,6 +137,7 @@ fn parse(body: &str) -> Option<Envelope<'_>> {
         (raw, None, None)
     };
     let mut settings = Settings::parse(base)?;
+    settings.observations = observations;
     let (rows, receipt) = if let Some((rows, id)) = before.rsplit_once("\nreceipt.v1 ") {
         if identity.is_none() || !valid_id(id) {
             return None;
@@ -192,6 +205,17 @@ impl History {
             // GameSession sequence is independent of the save slot. Native
             // conversations have their own namespace, even for the same object.
             let key = format!("\u{1e}native:{}:{}", identity.sequence, identity.instance);
+            let observations = input.settings.as_ref().and_then(|s| s.observations.clone());
+            if identity.sequence <= self.highest
+                && observations.is_some()
+                && !self.active.as_ref().is_some_and(|session| {
+                    session.key == key
+                        && session.epoch == memory.epoch()
+                        && session.observations == observations
+                })
+            {
+                return Ok(None);
+            }
             let mut turns = Vec::new();
             if let Some(payload) = input.export.as_deref()
                 && !self
@@ -216,6 +240,7 @@ impl History {
                     epoch: memory.epoch(),
                     pending: None,
                     validated_export: input.export,
+                    observations,
                 });
             } else if let Some(active) = self.active.as_mut() {
                 if active.key != key || active.epoch != memory.epoch() {
@@ -300,6 +325,89 @@ mod tests {
             .collect::<Vec<_>>()
             .join(";");
         format!("{scope}||v1:{scope}:{payload}")
+    }
+
+    #[test]
+    fn observations_are_frozen_across_one_conversation_and_retired_on_reload() -> Result<()> {
+        let mut history = History::default();
+        let mut memory = Memory::open(":memory:")?;
+        let frame = |id, serial, what| {
+            wire(
+                id,
+                "ask",
+                "What did you see?",
+                &format!(
+                    "{}|w1:{serial}:31:{what}",
+                    saved(&format!("{serial}:31"), &[])
+                ),
+                None,
+            )
+        };
+        let first = frame(1, 1, "1,hit,heard");
+        let (_, prefs) = history.begin(&first, &mut memory)?.unwrap();
+        assert_eq!(
+            prefs.unwrap().observations.unwrap().context(true),
+            [super::super::locale::text(true, "evidence.heard")]
+        );
+        assert!(
+            history
+                .begin(&frame(2, 1, "1,hit,seen"), &mut memory)?
+                .is_none()
+        );
+        assert!(history.begin(&frame(3, 2, ""), &mut memory)?.is_some());
+        assert!(history.begin(&first, &mut memory)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn direct_observations_never_call_a_model_or_dispatch_an_action() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        let mut adapter = Adapter::new(Provider::new(Profile::parse(PROFILE)?, false)?, true, None);
+        adapter.library = true;
+        let mut memory = Memory::open(":memory:")?;
+        for (i, (fact, question, en, key)) in [
+            (
+                "1,hit,seen",
+                "Call me Rain. Did you see the fight?",
+                true,
+                "evidence.seen",
+            ),
+            ("1,hit,heard", "Кто нанёс удар?", false, "evidence.heard"),
+            ("", "Who struck the blow?", true, "evidence.unknown"),
+            (
+                "1,hit,glimpse",
+                "Did you see the fight?",
+                true,
+                "evidence.glimpse",
+            ),
+            ("1,take,seen", "Who stole it?", true, "evidence.pickup"),
+            ("1,hit,victim", "Who hit you?", true, "evidence.victim"),
+            ("1,hit,hurt", "Кто тебя ударил?", false, "evidence.hurt"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = i as u64 + 1;
+            let scope = format!("{id}:31");
+            let payload = format!("{}|w1:{scope}:{fact}", saved(&scope, &[]));
+            fs::write(
+                dir.join("request.txt"),
+                wire(id, "ask", question, &payload, None),
+            )?;
+            adapter.poll(dir, &mut memory)?;
+            assert!(adapter.pending.is_none());
+            let response = snapshot(&dir.join("response.txt"))?;
+            let mut rows = response.lines();
+            assert_eq!(rows.next().unwrap(), id.to_string());
+            assert_eq!(rows.next(), Some("-1"));
+            assert_eq!(
+                decode(rows.next().unwrap(), 2048).unwrap(),
+                super::super::locale::text(en, key)
+            );
+            assert!(rows.all(|row| row.is_empty()));
+        }
+        Ok(())
     }
 
     #[test]

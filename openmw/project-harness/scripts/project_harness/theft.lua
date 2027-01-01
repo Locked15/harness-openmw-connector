@@ -22,6 +22,7 @@ local scene, closed, pending
 local function report(e, status)
     local result = {
         id=e.id, status=status, executed=status=='taken',
+        observers=status=='taken' and e.observers or nil,
         recordId=e.recordId, itemId=e.itemId, activationRequested=e.started~=nil,
         removed=e.removed, inventoryDelta=e.delta, crimeBefore=e.before, crimeAfter=e.after,
     }
@@ -130,6 +131,12 @@ local function activate(e)
     e.itemId=item.id
     e.initial=count(e)
     e.before=types.Player.getCrimeLevel(player)
+    if settings:get('witnesses')==true then
+        local ok,rows=pcall(function()
+            return require('scripts.project_harness.perception').snapshot(player,item,'take')
+        end)
+        if ok then e.observers=rows end
+    end
     e.started=core.getRealTime()
     item:activateBy(self)
 end

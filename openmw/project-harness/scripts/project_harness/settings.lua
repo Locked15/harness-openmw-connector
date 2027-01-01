@@ -64,8 +64,8 @@ local function group(name, keys, defaults)
         description=name .. 'Help', order=#groups, permanentStorage=true, settings=settings}
 end
 
-group('Dialogue', {'enabled','hover','draft','ai_drafts','rewrite','remember'},
-    {enabled=true, hover=true, draft=true, ai_drafts=true, rewrite=false, remember=false})
+group('Dialogue', {'enabled','hover','draft','ai_drafts','rewrite','witnesses','remember'},
+    {enabled=true, hover=true, draft=true, ai_drafts=true, rewrite=false, witnesses=true, remember=false})
 group('Connection', {'mode','profile'}, {})
 group('Models', models, {})
 group('Speech', {'speech_enabled','stt','tts','voice','embed'}, {speech_enabled=false})
@@ -148,6 +148,16 @@ local function publish()
             local base=#table.concat(fields,'|')+(fields[21] and 0 or 1)
             if base<=2700 and base+1+#backlog<=16000 then
                 fields[21],fields[22]=fields[21] or '',backlog
+            end
+        end
+        local facts=current.observations
+        if get('witnesses')==true and get('enabled')==true and type(facts)=='string'
+            and #facts<=400 and not facts:find('[^0-9a-z:;,]') then
+            local prior=fields[22] or ('v1:'..fields[20]..':')
+            local base=0
+            for i=1,21 do base=base+#(fields[i] or '') end
+            if base+20<=2700 and base+22+#prior+#facts<=16000 then
+                fields[21],fields[22],fields[23]=fields[21] or '',prior,facts
             end
         end
     end
