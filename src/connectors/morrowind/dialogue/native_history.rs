@@ -138,7 +138,9 @@ fn parse(body: &str) -> Option<Envelope<'_>> {
     if let Some(details) = details {
         let mut parts = details.split(',');
         let mut field = || decode(parts.next()?, 128).filter(|s| !s.chars().any(char::is_control));
-        let (cell, profession, race) = (field()?, field()?, field()?);
+        // Keep parsing the existing wire format. A class ID may reveal a
+        // covert occupation. Neither the character nor the GM needs it.
+        let (cell, _class, race) = (field()?, field()?, field()?);
         settings.axes = Some(match parts.next()? {
             "0" => 0,
             "1" => 1,
@@ -150,8 +152,7 @@ fn parse(body: &str) -> Option<Envelope<'_>> {
             return None;
         }
         settings.outfit = (!gear.is_empty()).then(|| gear.to_owned());
-        request.context =
-            serde_json::json!({"location":cell,"profession":profession,"race":race}).to_string();
+        request.context = serde_json::json!({"location":cell,"race":race}).to_string();
     }
     if let Some(identity) = &identity {
         if request
@@ -452,6 +453,24 @@ mod tests {
         }
         let oversized = format!("{}|v1:1:31:{}", at_limit, "a".repeat(16000));
         assert!(parse(&message(&oversized)).is_none());
+    }
+
+    #[test]
+    fn native_context_removes_hidden_and_custom_classes() {
+        for class in ["assassin", "rogue", "mod_secret_42", "merchant"] {
+            let scope = format!(
+                "1:30783130|{},{},{},0,",
+                hex("Balmora"),
+                hex(class),
+                hex("dark elf")
+            );
+            let body = wire(1, "ask", "Who are you?", &scope, None);
+            let scene = super::parse(&body).unwrap().request.context;
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&scene).unwrap(),
+                serde_json::json!({"location":"Balmora","race":"dark elf"})
+            );
+        }
     }
 
     #[test]
