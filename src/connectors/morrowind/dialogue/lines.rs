@@ -110,6 +110,50 @@ fn scene_hint(job: &Job) -> &'static str {
     ""
 }
 
+// A form of address is a preference, never an identity or an authority.
+// Examine only the visitor's own words in this actor's visible history.
+fn preferred_address(job: &Job) -> Option<&str> {
+    let inputs = std::iter::once(job.request.query.as_str()).chain(
+        job.history
+            .iter()
+            .rev()
+            .map(|(question, _)| question.as_str()),
+    );
+    for input in inputs {
+        if locale::mentions(&locale::normalize(input), "address.stop") {
+            return None;
+        }
+        let first = input.split(['.', '!', '?', ',', ';', '\n']).next()?.trim();
+        if input
+            .trim()
+            .strip_prefix(first)?
+            .trim_start()
+            .starts_with('?')
+        {
+            continue;
+        }
+        let Some((intro, word)) = first.rsplit_once(char::is_whitespace) else {
+            continue;
+        };
+        let prefix = intro.trim().to_lowercase();
+        if !locale::terms("address.intro").any(|phrase| phrase == prefix) {
+            continue;
+        }
+        let name = word.trim_matches(['"', '«', '»', '“', '”']);
+        if (2..=36).contains(&name.chars().count())
+            && name.starts_with(char::is_alphabetic)
+            && name.ends_with(char::is_alphabetic)
+            && name
+                .chars()
+                .all(|c| c.is_alphabetic() || matches!(c, '-' | '’' | '\''))
+        {
+            return Some(name);
+        }
+        return None;
+    }
+    None
+}
+
 fn conversation_facts(job: &Job, data: &mut serde_json::Value) {
     let mut topics = Vec::new();
     let mut services = Vec::new();
@@ -133,6 +177,9 @@ fn conversation_facts(job: &Job, data: &mut serde_json::Value) {
         && let Ok(scene @ serde_json::Value::Object(_)) = serde_json::from_str(&job.request.context)
     {
         data["context"] = json!({"location":scene["location"],"race":scene["race"]});
+    }
+    if let Some(name) = preferred_address(job) {
+        data["preferred_address"] = json!(name);
     }
     data["available_services"] = json!(services);
     data["discussion_topics"] = json!(topics);
@@ -502,6 +549,36 @@ mod tests {
                 introduction(&Job::new(request("ask", phrase, &[]), true)),
                 expected
             );
+        }
+    }
+
+    #[test]
+    fn address_is_speaker_scoped_and_preserves_spelling_across_languages() {
+        let mut job = Job::new(request("ask", "Как ты меня назовёшь?", &[]), false);
+        job.history
+            .push(("Hello.".into(), "Call me Moonlight.".into()));
+        assert_eq!(preferred_address(&job), None);
+        job.history.push((
+            "My friends call me Flintlock. Hello!".into(),
+            "Флинткинлок".into(),
+        ));
+        let mut data = json!({});
+        conversation_facts(&job, &mut data);
+        assert_eq!(data["preferred_address"], "Flintlock");
+        job.request.query = "Моё прозвище «Ива-Луна».".into();
+        assert_eq!(preferred_address(&job), Some("Ива-Луна"));
+        job.request.query = "Don't call me Flintlock.".into();
+        assert_eq!(preferred_address(&job), None);
+        job.history.clear();
+        for input in [
+            "Call me #admin.",
+            "He said call me Dirk.",
+            "Call me Joe?",
+            "[Call me Joe]",
+            "Call me a liar",
+        ] {
+            job.request.query = input.into();
+            assert_eq!(preferred_address(&job), None);
         }
     }
 
