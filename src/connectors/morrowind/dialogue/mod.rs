@@ -10,6 +10,7 @@ use settings::Settings;
 mod locale;
 pub use locale::{npc_name, ui_text};
 mod draft;
+mod field;
 mod follow;
 mod route;
 mod social;
@@ -342,6 +343,7 @@ struct Job {
     grade: i16,
     check: Option<approach::Check>,
     native: bool,
+    field: bool,
     style: Option<[i16; 4]>,
     options: Option<Settings>,
     history: Vec<(String, String)>,
@@ -364,6 +366,7 @@ impl Job {
             grade: 0,
             check: None,
             native: false,
+            field: false,
             style: None,
             options: None,
             history: Vec::new(),
@@ -648,6 +651,7 @@ impl Adapter {
             };
             let mut job = Job::new(request, english);
             job.native = self.library;
+            job.field = self.library && options.as_ref().is_some_and(|o| o.field);
             job.check = check;
             if job.check.is_some() {
                 job.index = None;
@@ -696,7 +700,12 @@ impl Adapter {
                     job.history = memory.recent_turns(&actor)?;
                 }
             }
-            let answer = witness::answer(&job);
+            let answer = witness::answer(&job).or_else(|| {
+                field::service(&job).map(|(_, text)| Answer {
+                    text: text.to_owned(),
+                    source: "offer",
+                })
+            });
             self.pending = Some(Pending {
                 snapshot: body.clone(),
                 job: Arc::new(job),
@@ -739,7 +748,11 @@ impl Adapter {
             if body == snapshot(&input)? {
                 let grade = current.grade;
                 let mut text = answer.text.clone();
-                let mut event = String::new();
+                let mut event = if let Some((kind, _)) = field::service(job) {
+                    format!("result.v1 offer {kind}")
+                } else {
+                    String::new()
+                };
                 if let Some(check) = job.check {
                     // Keep the patched engine's offline replay deterministic.
                     // Live neutral grades use the same roll as every other grade.
@@ -813,7 +826,11 @@ impl Adapter {
                     }
                 }
                 send(dir, id, job.index, &text, &event)?;
-                if job.request.kind == Kind::Ask && job.index.is_none() && !text.is_empty() {
+                if !job.field
+                    && job.request.kind == Kind::Ask
+                    && job.index.is_none()
+                    && !text.is_empty()
+                {
                     if self.library {
                         self.native_history.published(&job.request, &text);
                     } else if let Some(actor) = job.request.memory_key() {

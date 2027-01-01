@@ -123,7 +123,10 @@ pub(super) fn classify(r: &Request, native: bool, options: Option<&Settings>) ->
     if has("intent.negative") || has("skeptic.report") {
         return None;
     }
-    if !q.contains(['?', '？']) && r.actions.iter().any(|a| a.kind == "persuasion") {
+    if !q.contains(['?', '？'])
+        && (r.actions.iter().any(|a| a.kind == "persuasion")
+            || (native && options.is_some_and(|o| o.field)))
+    {
         let insult = has("check.taunt") || locale::terms("world_intent.insult").any(|v| v == words);
         let compliment = has("check.admire");
         if insult != compliment {
@@ -303,8 +306,10 @@ pub(super) fn result(job: &Job, grade: i16) -> Option<(String, String)> {
         (Check::Follow, true) => "line.follow_check",
         (Check::Follow, false) => "voice.refusal.unpersuaded",
         (Check::Stop, _) => "check.stop_request",
+        (Check::Strike, true) if job.field => "field.strike_attempt",
         (Check::Strike, true) => "check.strike_attempt",
         (Check::Strike, false) => "check.failed",
+        (Check::Theft(_), true) if job.field => "field.inspect",
         (Check::Theft(_), true) => "check.inspect",
         (Check::Theft(_), false) => "check.failed",
         _ => return None,

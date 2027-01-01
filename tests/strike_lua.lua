@@ -1,4 +1,5 @@
 -- Simulate only the engine boundary. No game, player input, data files or network.
+package.path='openmw/project-harness/?.lua;'..package.path
 local source='openmw/project-harness/scripts/project_harness/strike.lua'
 local function vec(x,y,z)
     return setmetatable({x=x,y=y,z=z,length=function() return math.sqrt(x*x+y*y+z*z) end},{
@@ -91,6 +92,7 @@ local function setup()
         return {hit=true,hitObject=s.focus}
     end
     local camera={
+        getFocusRay=function()return {hitObject=s.focus}end,
         getMode=function() return 1 end, MODE={FirstPerson=1},
         getPosition=function() return vec(0,0,0) end,
         viewportToWorldVector=function(p) return p.x==1 and vec(1,1,-1) or vec(1,0,0) end,
@@ -106,16 +108,21 @@ local function setup()
             return {setLifeTime=function() end,get=function(_,key) return attempts[key] end,
                 set=function(_,key,v) attempts[key]=v end}
         end
-        return {get=function() return not s.disabled end}
+        return {get=function(_,key)
+            if key=='field_enabled' then return not s.fieldDisabled end
+            return not s.disabled
+        end}
     end}
     for k,v in pairs({core=core,types=types,nearby=nearby,camera=camera,storage=storage,
         interfaces={UI={getMode=function() return s.menu end}},
         util={vector2=vec,vector3=vec},input={getBooleanActionValue=function() return s.manual end}}) do
         package.loaded['openmw.'..k]=v
     end
+    package.loaded['openmw.ui']={getCursorVisible=function()return s.cursor end}
     package.loaded['openmw.self']=npc
     local victim=dofile(source)
     package.loaded['openmw.self']=self
+    package.loaded['scripts.project_harness.checks']=nil
     local listener=dofile(source)
     function target:sendEvent(k,d)
         assert(k=='ProjectHarnessStrikeObserve')
@@ -137,6 +144,13 @@ local function setup()
     function s:check()
         listener.eventHandlers.UiModeChanged({newMode='Dialogue',arg=target})
         listener.eventHandlers.UiModeChanged({oldMode='Dialogue'})
+        listener.eventHandlers.ProjectHarnessCheck(self.event)
+    end
+    function s:bind(serial)
+        self.event.fieldSerial=serial or 17
+        listener.eventHandlers.ProjectHarnessFieldBind({serial=self.event.fieldSerial,issued=self.now,actor=target})
+    end
+    function s:result()
         listener.eventHandlers.ProjectHarnessCheck(self.event)
     end
     function s:tick(n)
@@ -238,3 +252,48 @@ s.listener.engineHandlers.onLoad()
 s:tick(50)
 assert(s.activations==0 and s.swings==0)
 print('Strike checks passed')
+
+local h=setup()
+h:bind();h.now=2;h:result();h:tick(22);h:hit(true);h.hp=43;h:tick(4)
+assert(h.results[1].status=='hit' and h.swings==1 and h.activations==1)
+h.event.id='2';h:bind();h:result();h:tick(1)
+assert(h.results[2].status=='refused' and h.activations==1)
+
+for _,change in ipairs({
+    function(t)t.focus=nil end,
+    function(t)t.focus=nil;t:tick(1);t.focus=t.target end,
+    function(t)t.fieldDisabled=true end,
+    function(t)t.disabled=true end,
+    function(t)t.now=8 end,
+    function(t)t.now=-1 end,
+    function(t)t.paused=true end,
+    function(t)t.menu='Interface' end,
+    function(t)t.cursor=true end,
+    function(t)t.target.position=t.object(230).position end,
+    function(t)t.target.enabled=false end,
+    function(t)t.event.fieldSerial=nil end,
+    function(t)t.event.fieldSerial=18 end,
+    function(t)t.event.actor=t.object(95) end,
+    function(t)t.listener.eventHandlers.UiModeChanged({newMode='Inventory'})end,
+    function(t)t.listener.engineHandlers.onLoad() end,
+    function(t)t.nearby.items[1]=setmetatable({},{__index=t.axe}) end,
+    function(t)t.axe.recordId='altered axe' end,
+    function(t)t:bind(18);t.event.fieldSerial=17 end,
+}) do
+    local t=setup()
+    t:bind();change(t);t:result();t:tick(30)
+    assert(t.activations==0 and t.uses==0 and t.swings==0 and #t.results==1)
+end
+local t=setup()
+t.nearby.items={};t:bind();t.nearby.items={t.axe};t:result();t:tick(2)
+assert(t.activations==0)
+t=setup();t:bind();t:result();t.listener.eventHandlers.UiModeChanged({oldMode='Journal'});t:tick(2)
+assert(t.activations==0)
+t=setup();t:bind();t:result();t:tick(14);t.fieldDisabled=true;t:tick(2)
+assert(t.results[1].status=='interrupted' and not t.results[1].attempted and t.stance==0)
+t=setup();t:bind();t.event.fieldSerial=19;t:result()
+t.event.id='3';t.event.fieldSerial=17;t:result();t:tick(2)
+assert(t.activations==1)
+t=setup();t.fieldDisabled=true;t:check();t:tick(2)
+assert(t.activations==1)
+print('Field strike bindings passed')

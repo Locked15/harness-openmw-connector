@@ -11,6 +11,7 @@ local function yes()return true end
 local function no()return false end
 local self,owner,item,items,result,calls,clock,mode,paused,blocked,occluded,enabled,history
 local inventory,bounty,record,check,frame,changed,load,run,ready
+local bind,focus,fieldEnabled,cursor
 local serial=0
 local function object(id)
     serial=serial+1
@@ -27,6 +28,7 @@ local function setup()
     inventory,bounty,result,ready=2,6,nil,true
     record='ingred_bread_01'
     owner,item=object('owner'),object(record)
+    focus,fieldEnabled,cursor=owner,true,false
     items={item}
     self={object=object('player'),position=v(0,0,0),isActive=yes,cell='room'}
     function self.object:sendEvent(kind,data)
@@ -37,9 +39,11 @@ local function setup()
     history={}
     local p=package.loaded
     p['openmw.core']={getRealTime=function()return clock end,isWorldPaused=function()return paused end}
+    p['openmw.ui']={getCursorVisible=function()return cursor end}
     p['openmw.self']=self
     p['openmw.util']={vector3=v,vector2=v}
-    p['openmw.camera']={getPosition=function()return self.position end,
+    p['openmw.camera']={getFocusRay=function()return {hitObject=focus}end,
+        getPosition=function()return self.position end,
         getViewTransform=function()return {apply=function(_,x)return x end} end,
         viewportToWorldVector=function()return v(1,-1,-1)end}
     p['openmw.types']={
@@ -65,7 +69,11 @@ local function setup()
         end
         if name=='ProjectHarnessResultIds' then return {get=function(_,id)return history[id]end} end
         assert(name=='SettingsProjectHarnessDialogue')
-        return {get=function(_,key)if key=='witnesses' then return true end; assert(key=='enabled');return enabled end}
+        return {get=function(_,key)
+            if key=='witnesses' then return true end
+            if key=='field_enabled' then return fieldEnabled end
+            assert(key=='enabled');return enabled
+        end}
     end}
     p['scripts.project_harness.perception']={snapshot=function(player,focus,verb)
         assert(calls==0 and player==self.object and focus==item and verb=='take')
@@ -74,6 +82,7 @@ local function setup()
     p['scripts.project_harness.checks']=nil
     local mod=dofile('openmw/project-harness/scripts/project_harness/theft.lua')
     check=mod.eventHandlers.ProjectHarnessCheck
+    bind=mod.eventHandlers.ProjectHarnessFieldBind
     frame=mod.engineHandlers.onFrame
     changed=mod.eventHandlers.UiModeChanged
     load=mod.engineHandlers.onLoad
@@ -167,3 +176,49 @@ for _,effect in ipairs({
     assert(calls==1 and result.status=='unverified' and not result.executed and not result.observers)
 end
 print('Player activation and independent transfer checks OK')
+
+local function arm(serial)
+    run.fieldSerial=serial or 17
+    bind({actor=owner,serial=run.fieldSerial,issued=clock})
+end
+setup();arm();clock=7;check(run);frame()
+assert(calls==1 and not result)
+item.count=0;inventory=3;frame()
+assert(result.executed and result.removed and result.inventoryDelta==1)
+result=nil;run.id='12';history['12']=true;arm();check(run);frame()
+assert(calls==1 and result.status=='refused')
+for _,change in ipairs({
+    function()run.actor=object('owner')end,
+    function()run.fieldSerial=nil end,
+    function()run.fieldSerial=18 end,
+    function()run.success=false end,
+    function()clock=8 end,
+    function()clock=-1 end,
+    function()paused=true end,
+    function()mode='Journal'end,
+    function()cursor=true end,
+    function()self.cell='other'end,
+    function()owner.dead=true end,
+    function()focus=object('owner')end,
+    function()focus=nil;frame();focus=owner end,
+    function()enabled=false end,
+    function()fieldEnabled=false end,
+    function()history[run.id]=nil end,
+    function()items[1]=object(record)end,
+    function()arm(18);run.fieldSerial=17 end,
+    function()changed({newMode='Inventory'})end,
+    function()load()end,
+}) do
+    setup();arm();change();check(run);frame();denied()
+end
+setup();arm();check(run);focus=nil;frame();denied()
+setup();arm();check(run);changed({oldMode='Journal'});frame();denied()
+setup();arm();check(run);clock=8;frame();denied()
+setup();items[1]=nil;arm();items[1]=item;check(run);frame();denied('missing')
+setup();items[2]=object(record);arm();items[2]=nil;check(run);frame();denied('ambiguous')
+setup();item.owner.recordId='other';arm();item.owner.recordId='owner';check(run);frame();denied('missing')
+setup();arm();run.fieldSerial=19;check(run);denied()
+result=nil;run.id='12';history[run.id]=true;run.fieldSerial=17;check(run);frame()
+assert(calls==1)
+setup();fieldEnabled=false;request();assert(calls==1)
+print('Field theft bindings passed')

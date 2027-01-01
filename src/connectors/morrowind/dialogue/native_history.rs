@@ -15,6 +15,7 @@ struct Session {
     // The UI can repeat the same snapshot with every hover. Never replay it.
     validated_export: Option<String>,
     observations: Option<super::witness::Observations>,
+    field: bool,
 }
 
 struct Published {
@@ -147,7 +148,27 @@ fn parse(body: &str) -> Option<Envelope<'_>> {
         (before, None)
     };
     // Preserve the last newline even with an empty context and no topic rows.
-    let mut request = Request::parse(&body[..rows.len() + 1])?;
+    let raw_request = &body[..rows.len() + 1];
+    let (ticket, tail) = raw_request.split_once('\n')?;
+    let mut request = if let Some(fields) = tail.strip_prefix("field\n") {
+        // Field exchanges carry no native buttons. The scope comes solely
+        // from the active actor and must not reuse a dialogue receipt.
+        let parsed = Request::parse(&format!("{ticket}\nask\n{fields}"))?;
+        if receipt.is_some()
+            || identity.is_none()
+            || fields.lines().count() != 4
+            || !parsed.actions.is_empty()
+            || parsed.query.len() > 1024
+            || parsed.query.chars().any(char::is_control)
+            || !parsed.context.is_empty()
+        {
+            return None;
+        }
+        settings.field = true;
+        parsed
+    } else {
+        Request::parse(raw_request)?
+    };
     if let Some(details) = details {
         let mut parts = details.split(',');
         let mut field = || decode(parts.next()?, 128).filter(|s| !s.chars().any(char::is_control));
@@ -205,7 +226,13 @@ impl History {
             // GameSession sequence is independent of the save slot. Native
             // conversations have their own namespace, even for the same object.
             let key = format!("\u{1e}native:{}:{}", identity.sequence, identity.instance);
+            let field = input.settings.as_ref().is_some_and(|s| s.field);
             let observations = input.settings.as_ref().and_then(|s| s.observations.clone());
+            if identity.sequence <= self.highest
+                && (field || self.active.as_ref().is_some_and(|s| s.field))
+            {
+                return Ok(None);
+            }
             if identity.sequence <= self.highest
                 && observations.is_some()
                 && !self.active.as_ref().is_some_and(|session| {
@@ -241,6 +268,7 @@ impl History {
                     pending: None,
                     validated_export: input.export,
                     observations,
+                    field,
                 });
             } else if let Some(active) = self.active.as_mut() {
                 if active.key != key || active.epoch != memory.epoch() {
@@ -407,6 +435,42 @@ mod tests {
             );
             assert!(rows.all(|row| row.is_empty()));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn field_exchange_is_actor_bound_once_and_never_selects_an_index() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        let mut adapter = Adapter::new(Provider::new(Profile::parse(PROFILE)?, false)?, true, None);
+        adapter.library = true;
+        let mut memory = Memory::open(":memory:")?;
+        let message = |id, scope, q| {
+            wire(id, "field", q, scope, None).replace(&format!("topic {}\n", hex("Services")), "")
+        };
+        let body = message(7, "1:31", "Show me your wares.");
+        assert!(super::parse(&body).unwrap().settings.unwrap().field);
+        assert!(super::parse(&message(8, "", "Show me your wares.")).is_none());
+        assert!(super::parse(&wire(8, "field", "Travel", "2:31", None)).is_none());
+        assert!(super::parse(&body.replace("options.v1", "receipt.v1 1\noptions.v1")).is_none());
+        fs::write(dir.join("request.txt"), &body)?;
+        adapter.poll_snapshot(dir, &mut memory, body, super::super::respond_control)?;
+        assert!(adapter.pending.is_none());
+        let reply = snapshot(&dir.join("response.txt"))?;
+        assert!(reply.starts_with("7\n-1\n"));
+        assert!(reply.ends_with("result.v1 offer barter\n"), "{reply}");
+        assert!(
+            adapter
+                .native_history
+                .begin(&message(8, "1:31", "Hello."), &mut memory)?
+                .is_none()
+        );
+        assert!(
+            adapter
+                .native_history
+                .begin(&message(9, "2:31", "Hello."), &mut memory)?
+                .is_some()
+        );
         Ok(())
     }
 

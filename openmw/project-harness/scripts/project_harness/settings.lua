@@ -4,6 +4,7 @@ local ui = require('openmw.ui')
 local core = require('openmw.core')
 local async = require('openmw.async')
 local storage = require('openmw.storage')
+local channel=require('scripts.project_harness.field_channel')
 local page = 'ProjectHarness'
 local renderer = 'ProjectHarnessAlias'
 local models = {'chat','player_character','game_master','director','target','summary'}
@@ -64,8 +65,8 @@ local function group(name, keys, defaults)
         description=name .. 'Help', order=#groups, permanentStorage=true, settings=settings}
 end
 
-group('Dialogue', {'enabled','hover','draft','ai_drafts','rewrite','witnesses','remember'},
-    {enabled=true, hover=true, draft=true, ai_drafts=true, rewrite=false, witnesses=true, remember=false})
+group('Dialogue', {'enabled','hover','draft','ai_drafts','rewrite','witnesses','remember','field_enabled'},
+    {enabled=true, hover=true, draft=true, ai_drafts=true, rewrite=false, witnesses=true, remember=false, field_enabled=true})
 group('Connection', {'mode','profile'}, {})
 group('Models', models, {})
 group('Speech', {'speech_enabled','stt','tts','voice','embed'}, {speech_enabled=false})
@@ -126,7 +127,25 @@ local function speakerFields()
     end
     return table.concat(values, ','), route, facts(data.facts), conversation
 end
-local root, last
+local root,last,inbox,fieldName
+local function field(view,value)
+    local identity=view and view.conversation
+    local name=identity and get('enabled')==true and get('field_enabled')==true
+        and channel.name(identity.serial,view.field,value) or nil
+    if fieldName==name then return end
+    if inbox then inbox:destroy(); inbox=nil end
+    fieldName=name
+    if not name then return end
+    inbox=ui.create{
+        type=ui.TYPE.TextEdit,name=name,layer='Windows',
+        props={visible=false,ignorePointerEvents=true},
+        events={textChanged=async:callback(function(text)
+            if fieldName==name and type(text)=='string' and #text<=4450 then
+                speaker:set('fieldReply',{serial=identity.serial,instance=identity.instance,wire=text})
+            end
+        end)},
+    }
+end
 local function publish()
     local language = core.l10n('ProjectHarness')('languageCode')
     if language ~= 'ru' and language ~= 'en' then return end
@@ -143,7 +162,7 @@ local function publish()
         local detail=details(current.details)
         if detail and #table.concat(fields,'|')+#detail<2700 then fields[21]=detail end
         local backlog=current.backlog
-        if get('remember')==true and get('enabled')==true and type(backlog)=='string'
+        if (get('remember')==true or current.field) and get('enabled')==true and type(backlog)=='string'
             and not backlog:find('[^0-9a-fv:;,]') then
             local base=#table.concat(fields,'|')+(fields[21] and 0 or 1)
             if base<=2700 and base+1+#backlog<=16000 then
@@ -161,8 +180,9 @@ local function publish()
             end
         end
     end
-    local name = 'OMWSE_Dialogue_v1_' .. bit('enabled') .. bit('hover') .. bit('draft')
-        .. '_' .. table.concat(fields, '|'):gsub('.', hex)
+    local value = bit('enabled') .. bit('hover') .. bit('draft') .. '_' .. table.concat(fields,'|'):gsub('.',hex)
+    local name='OMWSE_Dialogue_v1_'..value
+    field(fields[20] and speaker:getCopy('current'),value)
     if last == name then return end
     if root then root:destroy() end
     root = ui.create{type=ui.TYPE.Widget, layer='Windows', name=name,
