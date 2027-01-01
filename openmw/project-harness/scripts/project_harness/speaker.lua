@@ -8,7 +8,7 @@ section:setLifeTime(storage.LIFE_TIME.GameSession)
 local actor, cell, suspended, sink
 local journal=require('scripts.project_harness.journal')
 local book=journal.new()
-local transcript,shown
+local transcript,shown,style,styleKey
 local channel=require('scripts.project_harness.field_channel')
 local recent=journal.new()
 local editor,pending,launch,permit,last
@@ -65,6 +65,7 @@ local function report(result, status)
 end
 
 local function clear()
+    if style then style:destroy(); style,styleKey=nil,nil end
     if transcript then transcript:destroy(); transcript=nil end
     if shown then shown:destroy(); shown=nil end
     if pending then pending=nil; section:set('fieldReply',nil) end
@@ -203,6 +204,26 @@ local function activeView(view)
         and actor.id==view.instance and actor.recordId==view.record
 end
 
+-- Presentation flags never enter the prompt, save history, or action wire.
+local function syncStyle(view)
+    local key
+    if view and view.serial and not view.field and activeView(view) then
+        local show=options:get('explicit_topic')==true
+        local italic=options:get('italic_player')==true
+        key=string.format('OMWSE_Style_v1_%d_%d%d',view.serial,show and 1 or 0,italic and 1 or 0)
+    end
+    if key==styleKey then return end
+    if style then style:destroy(); style=nil end
+    styleKey=nil
+    if key then
+        style=widgets.create{
+            type=widgets.TYPE.Widget,layer='Windows',name=key,
+            props={visible=false,ignorePointerEvents=true},
+        }
+        styleKey=key
+    end
+end
+
 local function enqueueLine(view,wire)
     if not activeView(view) or view.queued then return end
     local entry=journal.line(wire,view.question,view.latest)
@@ -219,12 +240,10 @@ local function displayLine(view)
     if not activeView(view) or core.getRealTime()-entry.received>=1 or entry.line~=view.line then return end
     if entry.role=='r' and options:get('rewrite')~=true then return end
     local player=entry.role=='q'
-    local key=player and 'history_player' or (view.question.action and 'history_action' or 'history_npc')
-    local name=types.NPC.record(actor).name
-    if type(name)~='string' or not name:find('%S') or #name>512 or name:find('%c') then return end
-    local caption=core.l10n('ProjectHarness')(key,{name=name,text=entry.text})
+    -- The speaker is already in the caption of the conversation window.
     -- WindowManager::messageBox expands MyGUI tags even in dialogue mode.
-    caption=caption:gsub('#','')
+    local caption=entry.text:gsub('#','')
+    if not caption:find('%S') then return end
     widgets.showMessage(caption,{showInDialogue=true})
     if player then
         view.question=entry
@@ -254,6 +273,7 @@ local function open()
     }
     if view.serial then
         view.instance,view.record=snap.conversation.instance,actor.recordId
+        syncStyle(view)
         transcript=widgets.create{
             type=widgets.TYPE.TextEdit,layer='Windows',
             name=string.format('OMWSE_History_v1_%d',view.serial),
@@ -578,6 +598,7 @@ return {
         end
     end, onFrame=function()
         if (editor or pending or launch or permit) and not pcall(fieldFrame) then abortField() end
+        if style or transcript then syncStyle(scene) end
         if scene and scene.queued then pcall(displayLine,scene) end
         if sink and not remember() then sink:destroy(); sink=nil end
         if actor and not suspended and ui.getMode() == 'Dialogue' and not valid() then clear() end

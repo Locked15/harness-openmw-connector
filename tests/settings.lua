@@ -63,6 +63,13 @@ end
 local values={'auto','','en','','','','','','','','','','','0','1','1','','0',''}
 check('111',values)
 assert(registered.rewrite:get('rewrite')==true)
+for _,k in ipairs({'explicit_topic','italic_player'}) do
+    assert(registered[k]:get(k)==false)
+    registered[k]:set(k,true)
+    frame(.01)
+    check('111',values)
+    registered[k]:set(k,false)
+end
 assert(not registered.language)
 for _, lang in ipairs({'en','ru'}) do
     local text=assert(io.open(path..'l10n/ProjectHarness/'..lang..'.yaml'))
