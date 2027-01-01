@@ -238,6 +238,7 @@ fn blocked_provider_expires_locally() {
     let (outgoing, _unavailable) = mpsc::sync_channel(0);
     let (_sender, incoming) = mpsc::channel();
     let mut adapter = Adapter {
+        library: false,
         _worker: Worker(None),
         world: world::World::default(),
         seen: HashSet::new(),
@@ -561,4 +562,179 @@ fn standalone_uses_display_marker_and_forgets_on_engine_clear() -> Result<()> {
     assert!(memory.last_turn(&actor)?.is_none());
     assert!(connection.adapter.pending.is_none());
     Ok(())
+}
+
+#[test]
+fn locked_publication_reuses_result_and_never_resurrects_a_retired_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut memory = Memory::open(":memory:").unwrap();
+    let mut adapter = Adapter::new(mock(), true, None);
+    adapter.library = true;
+    let input = dir.path().join("request.txt");
+    let output = dir.path().join("response.txt");
+    let write = |id, kind| {
+        publish(
+            &input,
+            sample(id, kind, "Travel", &[("travel", "Travel")]).as_bytes(),
+        )
+        .unwrap()
+    };
+    for (id, kind) in [("51", "preview"), ("52", "click")] {
+        write(id, kind);
+        let start = Instant::now();
+        let err = loop {
+            if let Err(e) = adapter.poll_with(dir.path(), &mut memory, |_, _, _, _| {
+                Err(io::ErrorKind::PermissionDenied.into())
+            }) {
+                break e;
+            }
+            assert!(start.elapsed() < Duration::from_secs(2));
+            thread::sleep(Duration::from_millis(1));
+        };
+        assert_eq!(backoff(err.as_ref(), 0), Some(INTERVAL));
+        assert!(backoff(err.as_ref(), 12).is_none());
+        let current = adapter.pending.as_mut().unwrap();
+        current.answer.as_mut().unwrap().text = "cached".into();
+        current.sent = false;
+        if id == "51" {
+            adapter.poll(dir.path(), &mut memory).unwrap();
+            assert_eq!(
+                snapshot(&output).unwrap(),
+                format!("51\n-1\n{}\n", hex("cached"))
+            );
+        }
+    }
+    write("53", "ask");
+    let response = wait_for_response(&mut adapter, &mut memory, dir.path(), "53");
+    assert!(response.starts_with("53\n0\n"));
+    write("52", "click");
+    adapter.poll(dir.path(), &mut memory).unwrap();
+    assert!(adapter.pending.is_none());
+    assert_eq!(snapshot(&output).unwrap(), response);
+    assert!(backoff(&io::Error::from(io::ErrorKind::InvalidData), 0).is_none());
+}
+
+#[test]
+fn menu_language_governs_previews_and_accepts_explicit_foreign_speech() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut memory = Memory::open(":memory:").unwrap();
+    let mut adapter = Adapter::new(mock(), false, None);
+    adapter.library = true;
+    for (id, kind, language, query, english) in [
+        ("71", "preview", "ru", "Travel", false),
+        ("72", "click", "en", "Travel", true),
+        ("73", "ask", "en", "Что такое Имперский легион?", false),
+        ("74", "ask", "ru", "Where can I find Balmora?", true),
+        ("75", "ask", "ru", "Imperial Legion", false),
+        ("76", "ask", "en", "Привет", false),
+    ] {
+        let options = hex(&format!("offline||{language}|||||||||||0|0|1"));
+        let mut body = sample(
+            id,
+            kind,
+            query,
+            &[("travel", "Travel"), ("topic", "Imperial Legion")],
+        );
+        body.push_str(&format!("options.v1 {options}\n"));
+        publish(&dir.path().join("request.txt"), body.as_bytes()).unwrap();
+        let reply = wait_for_response(&mut adapter, &mut memory, dir.path(), id);
+        let text = decode(reply.lines().nth(2).unwrap(), 2048).unwrap();
+        assert!(language::accepts(english, &text), "{id} {text}");
+    }
+}
+
+#[test]
+fn direct_insult_can_offer_persuasion_but_cannot_select_taunt() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut memory = Memory::open(":memory:").unwrap();
+    let mut adapter = Adapter::new(mock(), false, None);
+    adapter.library = true;
+    for (id, query, expected) in [
+        ("81", "Ты дурак!", "0"),
+        ("82", "Он сказал «Ты дурак!»", "-1"),
+        ("83", "Ты дурак?", "-1"),
+        ("84", "[Ты дурак!]", "-1"),
+        ("85", "You fool!", "0"),
+    ] {
+        let body = sample(id, "ask", query, &[("persuasion", "Persuasion")]);
+        publish(&dir.path().join("request.txt"), body.as_bytes()).unwrap();
+        let reply = wait_for_response(&mut adapter, &mut memory, dir.path(), id);
+        assert_eq!(reply.lines().nth(1), Some(expected));
+    }
+}
+
+#[test]
+fn isolated_transactions_are_monotonic_and_never_switch_sessions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let profile = root.join("offline.toml");
+    fs::write(&profile, crate::replay::PROFILE).unwrap();
+    let mailbox = root.join("request.txt");
+    let request = |id: &str| sample(id, "ask", "Travel", &[("travel", "Travel")]);
+    fs::write(&mailbox, request("80")).unwrap();
+    let mut conn =
+        Connection::open(root, profile.to_str().unwrap(), false, true, None, None).unwrap();
+    conn.adapter.library = true;
+    let mut memory = Memory::open(":memory:").unwrap();
+    let mut stamp = String::new();
+    let mut transport = transactions::Transport::prepare(root).unwrap();
+    assert_eq!(
+        fs::read(root.join("features.v2")).unwrap(),
+        b"transactions-v2\n"
+    );
+    let mut tick = || transport.poll(&mut conn, &mut memory, &mut stamp).unwrap();
+    tick();
+    let token = "a".repeat(32);
+    let active = root.join("session.active");
+    let base = root.join(format!("transactions-{token}"));
+    let other = root.join(format!("transactions-{}", "b".repeat(32)));
+    fs::write(&active, &token).unwrap();
+    let put = |base: &Path, id: &str, body: &str| {
+        let path = base.join(id);
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.join("request.txt"), request(body)).unwrap();
+        path.join("response.txt")
+    };
+    let foreign = put(&other, "500", "500");
+    let latest = put(&base, "10", "10");
+    let old = put(&base, "9", "9");
+    put(&base, "099", "099");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(other.join("500"), base.join("600")).unwrap();
+    let wait = |tick: &mut dyn FnMut(), path: &Path| {
+        let start = Instant::now();
+        while !path.exists() {
+            tick();
+            assert!(start.elapsed() < Duration::from_secs(2));
+            thread::sleep(Duration::from_millis(1));
+        }
+    };
+    wait(&mut tick, &latest);
+    assert!(snapshot(&latest).unwrap().starts_with("10\n0\n"));
+    fs::remove_dir_all(base.join("10")).unwrap();
+    fs::write(&mailbox, request("81")).unwrap();
+    tick();
+    let replay = put(&base, "10", "10");
+    tick();
+    let occupied = put(&base, "11", "11");
+    fs::write(&occupied, "prior").unwrap();
+    tick();
+    assert_eq!(snapshot(&occupied).unwrap(), "prior");
+    let mismatch = put(&base, "12", "13");
+    tick();
+    put(&base, "13", "13");
+    tick();
+    fs::remove_dir_all(base.join("13")).unwrap();
+    tick();
+    let next = put(&base, "14", "14");
+    wait(&mut tick, &next);
+    fs::write(&active, "b".repeat(32)).unwrap();
+    for _ in 0..10 {
+        tick();
+    }
+    for path in [old, foreign, replay, mismatch, root.join("response.txt")] {
+        assert!(!path.exists())
+    }
+    fs::write(root.join("features.v2"), "invalid").unwrap();
+    assert!(transactions::Transport::prepare(root).is_err());
 }

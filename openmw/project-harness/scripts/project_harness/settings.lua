@@ -1,0 +1,123 @@
+-- Only public aliases cross this boundary. Credentials belong to the native profile.
+local I = require('openmw.interfaces')
+local ui = require('openmw.ui')
+local core = require('openmw.core')
+local async = require('openmw.async')
+local storage = require('openmw.storage')
+local page = 'ProjectHarness'
+local renderer = 'ProjectHarnessAlias'
+local models = {'chat','player_character','game_master','director','target','summary'}
+local audio = {'stt','tts','voice','embed'}
+local sections, groups = {}, {}
+
+local function safe(value, model)
+    if type(value) ~= 'string' or #value > 64 then return false end
+    if value == '' then return true end
+    local s = value:lower()
+    local pattern = model and '^[a-z0-9][a-z0-9._%-/:]*$' or '^[a-z0-9][a-z0-9._%-]*$'
+    return s:match(pattern) and not s:find('://', 1, true) and not s:find('..', 1, true)
+        and not s:match('^sk[-_]')
+        and not s:match('^gh%w_') and not s:match('^github_pat_')
+        and not s:match('^www%.') and not s:match('^https?%.')
+        and not s:match(string.rep('%w', 32)) and not s:match('^eyj')
+end
+
+local function alias(value, model)
+    return safe(value, model) and value or ''
+end
+
+I.Settings.registerRenderer(renderer, function(value, set, arg)
+    local model = arg and arg.model
+    return {
+        template=I.MWUI.templates.box,
+        content=ui.content{{
+            template=I.MWUI.templates.textEditLine,
+            props={text=alias(value, model)},
+            events={textChanged=async:callback(function(text)
+                if safe(text, model) then set(text) end
+            end)},
+        }},
+    }
+end)
+
+I.Settings.registerPage{key=page, l10n=page, name='title', description='about'}
+
+local function group(name, keys, defaults)
+    local id = 'Settings' .. page .. name
+    local section = storage.playerSection(id)
+    local settings = {}
+    for _, key in ipairs(keys) do
+        sections[key] = section
+        local default = defaults[key]
+        local setting = {key=key, name=key, default='', renderer=renderer}
+        if key ~= 'profile' and key ~= 'mode' and default == nil then setting.argument = {model=true} end
+        if type(default) == 'boolean' then
+            setting.renderer, setting.default = 'checkbox', default
+        elseif key == 'mode' then
+            setting.renderer, setting.default = 'select', 'auto'
+            setting.argument = {l10n=page, items={'auto','offline'}}
+        end
+        settings[#settings+1] = setting
+    end
+    groups[#groups+1] = section
+    I.Settings.registerGroup{key=id, page=page, l10n=page, name=name,
+        description=name .. 'Help', order=#groups, permanentStorage=true, settings=settings}
+end
+
+group('Dialogue', {'enabled','hover','draft','ai_drafts','rewrite'},
+    {enabled=true, hover=true, draft=true, ai_drafts=true, rewrite=false})
+group('Connection', {'mode','profile'}, {})
+group('Models', models, {})
+group('Speech', {'speech_enabled','stt','tts','voice','embed'}, {speech_enabled=false})
+
+local function get(key) return sections[key]:get(key) end
+local function bit(key) return get(key) == true and '1' or '0' end
+local function hex(c) return string.format('%02x', c:byte()) end
+local speaker = storage.playerSection('ProjectHarnessSpeaker')
+speaker:setLifeTime(storage.LIFE_TIME.GameSession)
+local function speakerFields()
+    local data = speaker:getCopy('current')
+    if type(data) ~= 'table' then return '', '0' end
+    local route = data.balmora == true and '1' or '0'
+    local values = {}
+    for _, key in ipairs({'speech','personality','reputation','disposition'}) do
+        local n = data[key]
+        if type(n) ~= 'number' or n%1 ~= 0 or n < -32768 or n > 32767 then return '', route end
+        values[#values+1] = string.format('%d', n)
+    end
+    return table.concat(values, ','), route
+end
+local root, last
+local function publish()
+    local language = core.l10n('ProjectHarness')('languageCode')
+    if language ~= 'ru' and language ~= 'en' then return end
+    local fields = {get('mode') == 'auto' and 'auto' or 'offline', alias(get('profile')), language}
+    for _, keys in ipairs({models, audio}) do
+        for _, key in ipairs(keys) do fields[#fields+1] = alias(get(key), true) end
+    end
+    for _, key in ipairs({'speech_enabled','rewrite','ai_drafts'}) do
+        fields[#fields+1] = bit(key)
+    end
+    fields[17], fields[18] = speakerFields()
+    local name = 'OMWSE_Dialogue_v1_' .. bit('enabled') .. bit('hover') .. bit('draft')
+        .. '_' .. table.concat(fields, '|'):gsub('.', hex)
+    if last == name then return end
+    if root then root:destroy() end
+    root = ui.create{type=ui.TYPE.Widget, layer='Windows', name=name,
+        props={visible=false, ignorePointerEvents=true}}
+    last = name
+end
+
+local dirty, elapsed = true, 0
+speaker:subscribe(async:callback(function() dirty = true end))
+for _, section in ipairs(groups) do
+    section:subscribe(async:callback(function() dirty = true end))
+end
+-- First frame also publishes persistent values after reload. Poll for locale changes.
+return {engineHandlers={onFrame=function(dt)
+    elapsed = elapsed + dt
+    if dirty or elapsed >= 1 then
+        dirty, elapsed = false, 0
+        publish()
+    end
+end}}

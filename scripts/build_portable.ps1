@@ -26,3 +26,7 @@ $connector = $manifest.packages | Where-Object name -eq 'harness-openmw-connecto
 Copy-Item target/release/harness.dll "$dir/dialogue.dll"
 Copy-Item LICENSE "$dir/Connector-LICENSE.txt"
 if (Get-ChildItem "$out" -Recurse -Filter '*.exe') { throw 'Unexpected executable in module' }
+$vfs = "$out/resources/vfs"
+New-Item -ItemType Directory -Force $vfs | Out-Null
+Copy-Item -Recurse openmw/project-harness/* $vfs
+if (-not (Test-Path "$vfs/ProjectHarness.omwscripts")) { throw 'Settings script missing' }

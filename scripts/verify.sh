@@ -36,3 +36,5 @@ python3 -B scripts/test_dialogue_lab.py
 python3 -B scripts/test_check_openmw.py
 python3 -B scripts/test_omwse_lab.py
 for source in openmw/harness-omwse/scripts/harness_omwse/*.lua tests/omwse/*.lua; do luac -p "$source"; done
+luac -p openmw/project-harness/scripts/project_harness/settings.lua
+lua tests/settings.lua
