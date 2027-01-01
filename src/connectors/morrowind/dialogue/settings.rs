@@ -10,7 +10,57 @@ use std::{
 };
 
 #[derive(Clone, Eq, PartialEq)]
+pub(super) struct Facts {
+    pub actor: String,
+    pub intelligence: i16,
+    pub resistance: i16,
+    pub busy: bool,
+    pub duty: bool,
+    pub favor: bool,
+    pub theft: bool,
+    pub sneak: i16,
+}
+impl Facts {
+    fn parse(value: &str) -> Option<Self> {
+        let fields: Vec<_> = value.split(',').collect();
+        let [
+            name,
+            intelligence,
+            resistance,
+            busy,
+            duty,
+            favor,
+            theft,
+            sneak,
+        ] = fields.as_slice()
+        else {
+            return None;
+        };
+        let actor = super::decode(name, 128)?;
+        if actor.is_empty() || actor.chars().any(char::is_control) {
+            return None;
+        }
+        let bit = |v: &str| match v {
+            "0" => Some(false),
+            "1" => Some(true),
+            _ => None,
+        };
+        Some(Self {
+            actor,
+            intelligence: intelligence.parse().ok()?,
+            resistance: resistance.parse().ok()?,
+            busy: bit(busy)?,
+            duty: bit(duty)?,
+            favor: bit(favor)?,
+            theft: bit(theft)?,
+            sneak: sneak.parse().ok()?,
+        })
+    }
+}
+
+#[derive(Clone, Eq, PartialEq)]
 pub(super) struct Settings {
+    pub(super) facts: Option<Facts>,
     pub(super) style: Option<[i16; 4]>,
     pub(super) balmora: bool,
     offline: bool,
@@ -65,7 +115,17 @@ impl Settings {
         if !s.is_ascii() || s.len() > 2700 {
             return None;
         }
-        let fields: Vec<_> = s.split('|').collect();
+        let mut fields: Vec<_> = s.split('|').collect();
+        let facts = if fields.len() == 19 {
+            let last = fields.pop()?;
+            if last.is_empty() {
+                None
+            } else {
+                Some(Facts::parse(last)?)
+            }
+        } else {
+            None
+        };
         let (style, balmora) = match fields.as_slice() {
             [base @ .., stats, route] if base.len() == 16 => {
                 let style = if stats.is_empty() {
@@ -99,6 +159,7 @@ impl Settings {
             return None;
         }
         Some(Self {
+            facts,
             style,
             balmora,
             offline: match fields[0] {

@@ -1,2 +1,4 @@
 MENU: scripts/project_harness/settings.lua
 PLAYER: scripts/project_harness/speaker.lua
+NPC: scripts/project_harness/reaction.lua
+PLAYER: scripts/project_harness/theft.lua

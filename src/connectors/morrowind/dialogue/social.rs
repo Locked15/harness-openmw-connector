@@ -5,7 +5,6 @@ use crate::connectors::morrowind::{
     negotiation::{Approach, Encounter, Evidence, Speaker},
 };
 use crate::providers::Provider;
-use std::time::Instant;
 
 #[derive(Clone, Default)]
 pub(super) struct Snapshot {
@@ -18,6 +17,24 @@ pub(super) struct Snapshot {
 }
 
 impl Snapshot {
+    pub(super) fn from_menu(options: &super::Settings) -> Option<Self> {
+        let [speech, personality, reputation, disposition] = options.style?;
+        let facts = options.facts.as_ref()?;
+        Some(Self {
+            actor: facts.actor.clone(),
+            player: Speaker {
+                speech,
+                personality,
+                reputation,
+                intelligence: facts.intelligence,
+                appearance: 0,
+            },
+            disposition,
+            resistance: facts.resistance,
+            ..Default::default()
+        })
+    }
+
     pub(super) fn parse(text: &str) -> Option<Self> {
         let fields: Vec<_> = text.split(' ').collect();
         let [
@@ -134,7 +151,7 @@ pub(super) fn intent(request: &Request) -> Option<Mode> {
     None
 }
 
-pub(super) fn line(job: &Job, provider: &Provider, budget: &mut Budget) -> String {
+pub(super) fn line(job: &Job, _provider: &Provider, _budget: &mut Budget) -> String {
     let line = |key| locale::text(job.english, key).to_owned();
     let Some(state) = job.request.state.as_ref() else {
         return line("social.unavailable");
@@ -157,18 +174,6 @@ pub(super) fn line(job: &Job, provider: &Provider, budget: &mut Budget) -> Strin
     let view = state.impression();
     let mut player = state.player;
     player.appearance = view.bonus;
-    let mut argument = 0;
-    if matches!(approach, Approach::Haggle | Approach::Appeal)
-        && matches!(provider, Provider::LiteLLM(_))
-        && let Some(timeout) = job.deadline.checked_duration_since(Instant::now())
-        && !timeout.is_zero()
-        && budget.reserve()
-    {
-        println!("dialogue kind=game_master live_attempt={}", budget.attempts);
-        argument = provider
-            .score_argument(&job.request.query, timeout)
-            .unwrap_or_default();
-    }
     // Seed once per client session. A new request ID, a translation or a
     // paraphrase must not reroll a negotiation with the same counterpart.
     use std::hash::{BuildHasher, RandomState};
@@ -193,7 +198,7 @@ pub(super) fn line(job: &Job, provider: &Provider, budget: &mut Budget) -> Strin
         evidence: Evidence::Unverified,
         approach,
         service: true,
-        argument,
+        argument: job.grade,
         roll,
     };
     match scene.evaluate() {

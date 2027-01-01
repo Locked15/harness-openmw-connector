@@ -22,7 +22,18 @@ pub(super) fn parse(line: &str) -> Option<[bool; 6]> {
     fields.next().is_none().then_some(result)
 }
 
+#[allow(dead_code)]
 pub(super) fn handle(dir: &Path, request: &Request, en: bool) -> std::io::Result<bool> {
+    handle_graded(dir, request, en, 0, 1)
+}
+
+pub(super) fn handle_graded(
+    dir: &Path,
+    request: &Request,
+    en: bool,
+    grade: i16,
+    roll: u8,
+) -> std::io::Result<bool> {
     if request.kind != Kind::Ask
         || super::route::quoted(&request.query)
         || request.query.contains(['[', ']'])
@@ -134,7 +145,7 @@ pub(super) fn handle(dir: &Path, request: &Request, en: bool) -> std::io::Result
             resistance: s.resistance,
         },
     );
-    match willingness::assess(facts.as_ref(), phrase) {
+    match willingness::assess_graded(facts.as_ref(), phrase, grade, roll) {
         Ok(reason) => {
             let line = match (reason, assessment.map(|a| a.intent)) {
                 (_, Some(Intent::Danger)) => "line.follow_safety",
@@ -189,6 +200,11 @@ mod tests {
                 accepted,
                 "{input}"
             );
+        }
+        for (grade, roll, accepted) in [(-5, 1, false), (5, 100, true)] {
+            assert!(handle_graded(dir.path(), &r, false, grade, roll).unwrap());
+            let reply = std::fs::read_to_string(dir.path().join("response.txt")).unwrap();
+            assert_eq!(reply.contains("companion.v1 known_theft"), accepted);
         }
         for kind in [Kind::Preview, Kind::Click] {
             r.kind = kind;

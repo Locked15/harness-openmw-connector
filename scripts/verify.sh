@@ -38,3 +38,6 @@ python3 -B scripts/test_omwse_lab.py
 for source in openmw/harness-omwse/scripts/harness_omwse/*.lua tests/omwse/*.lua; do luac -p "$source"; done
 luac -p openmw/project-harness/scripts/project_harness/settings.lua
 lua tests/settings.lua
+for file in openmw/project-harness/scripts/project_harness/*.lua; do luac -p "$file"; done
+lua tests/approach_lua.lua
+lua tests/theft_lua.lua

@@ -75,17 +75,33 @@ local function bit(key) return get(key) == true and '1' or '0' end
 local function hex(c) return string.format('%02x', c:byte()) end
 local speaker = storage.playerSection('ProjectHarnessSpeaker')
 speaker:setLifeTime(storage.LIFE_TIME.GameSession)
+local function facts(f)
+    if type(f)~='table' or type(f.record)~='string' or #f.record<1 or #f.record>128
+        or f.record:find('%c') then return '' end
+    local out = {(f.record:gsub('.',hex))}
+    for _,key in ipairs({'intelligence','resistance','busy','duty','favor','theft','sneak'}) do
+        local v = f[key]
+        if key=='intelligence' or key=='resistance' or key=='sneak' then
+            if type(v)~='number' or v%1~=0 or v < -32768 or v > 32767 then return '' end
+            out[#out+1]=string.format('%d',v)
+        else
+            if type(v)~='boolean' then return '' end
+            out[#out+1]=v and '1' or '0'
+        end
+    end
+    return table.concat(out,',')
+end
 local function speakerFields()
     local data = speaker:getCopy('current')
-    if type(data) ~= 'table' then return '', '0' end
+    if type(data) ~= 'table' then return '', '0', '' end
     local route = data.balmora == true and '1' or '0'
     local values = {}
     for _, key in ipairs({'speech','personality','reputation','disposition'}) do
         local n = data[key]
-        if type(n) ~= 'number' or n%1 ~= 0 or n < -32768 or n > 32767 then return '', route end
+        if type(n) ~= 'number' or n%1 ~= 0 or n < -32768 or n > 32767 then return '', route, '' end
         values[#values+1] = string.format('%d', n)
     end
-    return table.concat(values, ','), route
+    return table.concat(values, ','), route, facts(data.facts)
 end
 local root, last
 local function publish()
@@ -98,7 +114,7 @@ local function publish()
     for _, key in ipairs({'speech_enabled','rewrite','ai_drafts'}) do
         fields[#fields+1] = bit(key)
     end
-    fields[17], fields[18] = speakerFields()
+    fields[17], fields[18], fields[19] = speakerFields()
     local name = 'OMWSE_Dialogue_v1_' .. bit('enabled') .. bit('hover') .. bit('draft')
         .. '_' .. table.concat(fields, '|'):gsub('.', hex)
     if last == name then return end

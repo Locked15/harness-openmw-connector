@@ -16,9 +16,14 @@ pub enum Job {
         question: String,
         history: Vec<(String, String)>,
     },
+    GradeFollow {
+        attempt: String,
+        name: String,
+    },
     Speak(String),
 }
 pub enum Output {
+    FollowGrade(i16),
     Words(String),
     Target(String),
     Answer(String),
@@ -28,6 +33,17 @@ type Result = std::result::Result<Output, Error>;
 
 fn execute(provider: &mut Provider, job: Job, lang: &str) -> Result {
     Ok(match job {
+        Job::GradeFollow { attempt, name } => {
+            // No private stats, knowledge flags, decision or internal identifiers.
+            let context = serde_json::json!({"name": name, "goal": "Ask to accompany the player"})
+                .to_string();
+            Output::FollowGrade(provider.score_approach(
+                "follow",
+                &attempt,
+                &context,
+                std::time::Duration::from_secs(8),
+            )?)
+        }
         Job::Transcribe(pcm) => Output::Words(provider.transcribe(&pcm, Some(lang))?),
         Job::Classify(words, candidates) => Output::Target(provider.classify(&words, &candidates)?),
         Job::Reply {

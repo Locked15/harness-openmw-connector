@@ -170,7 +170,7 @@ impl Transport {
             self.retired = true;
             return Ok(());
         }
-        adapter.poll_snapshot(&dir, memory, body, |_, key, index, text| {
+        adapter.poll_snapshot(&dir, memory, body, |_, key, index, text, control| {
             if key != number
                 || session(root)?.as_ref() != Some(base)
                 || !ordinary(base, true)?
@@ -180,7 +180,10 @@ impl Transport {
             {
                 return Err(io::ErrorKind::NotFound.into());
             }
-            create(&output, encode_response(key, index, text, "").as_bytes())
+            create(
+                &output,
+                encode_response(key, index, text, control).as_bytes(),
+            )
         })?;
         self.retired = adapter.pending.is_none();
         Ok(())

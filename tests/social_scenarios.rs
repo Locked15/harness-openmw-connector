@@ -49,6 +49,7 @@ fn authority_is_not_a_mandate() {
     let mut e = encounter(Approach::Authority);
     e.roll = 1;
     e.player = speaker(100);
+    e.argument = 5;
     assert_eq!(e.evaluate().unwrap().line, "social.need_proof");
     e.evidence = Evidence::Contradicted;
     assert_eq!(e.evaluate().unwrap().line, "social.contradiction");
@@ -61,9 +62,18 @@ fn bargaining_checks_willingness_without_setting_price() {
     let mut e = encounter(Approach::Haggle);
     assert!(!e.evaluate().unwrap().willing);
     e.argument = i16::MAX;
+    assert!(!e.evaluate().unwrap().willing);
+    e.argument = 5;
     let a = e.evaluate().unwrap();
     assert!(a.willing);
-    assert_eq!(a.threshold, 55);
+    assert_eq!(a.threshold, 100);
+    e.roll = 100;
+    assert!(e.evaluate().unwrap().willing);
+    e.argument = -5;
+    e.roll = 1;
+    let a = e.evaluate().unwrap();
+    assert_eq!(a.threshold, 0);
+    assert!(!a.willing);
     e.service = false;
     assert!(e.evaluate().is_err());
 }

@@ -97,7 +97,27 @@ pub fn request(phrase: &str) -> Option<Reason> {
 /// Lua repeats these gates immediately before changing the AI package.
 /// Only an observed favor can support a claim of prior help.
 pub fn assess(facts: Option<&FollowFacts>, phrase: &str) -> Result<Reason, Refusal> {
-    let facts = facts.ok_or(Refusal::MissingFacts)?;
+    assess_graded(facts, phrase, 0, 1)
+}
+
+/// Legacy escorts still require the engine's exact stat minimum. A good
+/// approach cannot authorize a command that the receiving engine would reject.
+pub fn assess_graded(
+    facts: Option<&FollowFacts>,
+    phrase: &str,
+    grade: i16,
+    roll: u8,
+) -> Result<Reason, Refusal> {
+    let (reason, base) = eligible(facts.ok_or(Refusal::MissingFacts)?, phrase)?;
+    if base < 50 || !super::quality::resolve(base, grade, roll).success {
+        return Err(Refusal::Unpersuaded);
+    }
+    Ok(reason)
+}
+
+/// Return a chance only after verifying motive, availability and minimum trust.
+/// The caller must still resolve the check and revalidate the actor on execution.
+pub fn eligible(facts: &FollowFacts, phrase: &str) -> Result<(Reason, i16), Refusal> {
     if facts.busy {
         return Err(Refusal::Busy);
     }
@@ -119,12 +139,11 @@ pub fn assess(facts: Option<&FollowFacts>, phrase: &str) -> Result<Reason, Refus
         reputation: facts.reputation,
         appearance: 0,
     };
-    if facts.disposition < min_disposition
-        || speaker.opposed_score(facts.disposition, facts.resistance) < min_score
-    {
+    if facts.disposition < min_disposition {
         return Err(Refusal::Unpersuaded);
     }
-    Ok(reason)
+    let score = speaker.opposed_score(facts.disposition, facts.resistance);
+    Ok((reason, (50 + score - min_score).clamp(0, 100)))
 }
 
 #[cfg(test)]
@@ -389,5 +408,38 @@ mod tests {
             assess(Some(&FollowFacts { speech: 38, ..f }), pump),
             Err(Refusal::Unpersuaded)
         );
+    }
+
+    #[test]
+    fn grades_never_override_escort_requirements() {
+        let mut f = facts();
+        assert_eq!(eligible(&f, BRIEF), Ok((Reason::BriefHelp, 50)));
+        assert_eq!(
+            assess_graded(Some(&f), BRIEF, 0, 50),
+            assess(Some(&f), BRIEF)
+        );
+        assert_eq!(
+            assess_graded(Some(&f), BRIEF, 0, 51),
+            Err(Refusal::Unpersuaded)
+        );
+        assert_eq!(
+            assess_graded(Some(&f), BRIEF, -5, 1),
+            Err(Refusal::Unpersuaded)
+        );
+        assert_eq!(
+            assess_graded(Some(&f), BRIEF, 5, 100),
+            Ok(Reason::BriefHelp)
+        );
+        assert_eq!(assess_graded(Some(&f), FAVOR, 5, 1), Err(Refusal::NoMotive));
+        f.resistance = 52;
+        assert_eq!(eligible(&f, BRIEF), Ok((Reason::BriefHelp, 49)));
+        assert_eq!(
+            assess_graded(Some(&f), BRIEF, 5, 1),
+            Err(Refusal::Unpersuaded)
+        );
+        f.disposition = 79;
+        assert_eq!(eligible(&f, BRIEF), Err(Refusal::Unpersuaded));
+        f.duty = true;
+        assert_eq!(assess_graded(Some(&f), BRIEF, 5, 1), Err(Refusal::Duty));
     }
 }

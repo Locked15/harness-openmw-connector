@@ -1,3 +1,4 @@
+package.path='openmw/project-harness/?.lua;'..package.path
 -- Isolated MENU settings contract, including persisted state and game locale.
 local path = 'openmw/project-harness/'
 local sections, registered, root, locale = {}, {}, nil, 'en'
@@ -56,10 +57,10 @@ end
 local frame=load()
 local function check(bits, fields)
     local prefix, hex=root.name:match('^OMWSE_Dialogue_v1_([01]+)_([0-9a-f]+)$')
-    assert(bits==prefix and #fields==18)
+    assert(bits==prefix and #fields==19)
     assert(hex:gsub('..',function(s) return string.char(tonumber(s,16)) end)==table.concat(fields,'|'))
 end
-local values={'auto','','en','','','','','','','','','','','0','0','1','','0'}
+local values={'auto','','en','','','','','','','','','','','0','0','1','','0',''}
 check('111',values)
 assert(not registered.language)
 for _, lang in ipairs({'en','ru'}) do
@@ -130,6 +131,18 @@ local function change(new,arg,stats,route)
 end
 assert(sections.ProjectHarnessSpeaker.lifetime=='session')
 change('Dialogue',npc,'57,61,-3,42','1')
+local snapshot=sections.ProjectHarnessSpeaker:getCopy('current')
+snapshot.facts={record='fargoth',intelligence=61,resistance=13,busy=false,
+    duty=false,favor=true,theft=true,sneak=29}
+sections.ProjectHarnessSpeaker:set('current',snapshot)
+values[19]='666172676f7468,61,13,0,0,1,1,29'
+frame(.02)
+check('000',values)
+snapshot.facts.sneak=nil
+sections.ProjectHarnessSpeaker:set('current',snapshot)
+values[19]=''
+frame(.02)
+check('000',values)
 change('Travel',npc,'','0')
 speech=63
 change('Dialogue',nil,'63,61,-3,42','1')

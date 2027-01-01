@@ -7,12 +7,13 @@ pub const OMWSE_SERVICE: &str = "harness.chat";
 
 const REQUIRED: Requirements<'static> = Requirements {
     major: 1,
-    min_minor: 0,
+    min_minor: 1,
     required: &[
         "dialogue.adapter",
         "memory.checkpoints",
         "social.observations",
         "tools.scoped",
+        "checks.approach",
         "models.litellm",
         "models.mock",
         #[cfg(feature = "microphone")]

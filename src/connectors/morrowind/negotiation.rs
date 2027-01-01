@@ -114,11 +114,11 @@ impl Encounter {
 
     // Connector balance only. An argument never alters a game fact or overrides a refusal.
     fn threshold(&self, speaker: Speaker) -> u8 {
-        (speaker.opposed_score(self.disposition, self.resistance) + self.trust.clamp(-20, 20)
+        let base = speaker.opposed_score(self.disposition, self.resistance)
+            + self.trust.clamp(-20, 20)
             - if self.suspicious { 15 } else { 0 }
-            + speaker.appearance.clamp(-20, 20)
-            + self.argument.clamp(-5, 5))
-        .clamp(1, 99) as u8
+            + speaker.appearance.clamp(-20, 20);
+        super::quality::resolve(base, self.argument, self.roll).chance
     }
 
     pub fn register(&self, registry: &mut Registry) -> Result<(), Error> {

@@ -1,7 +1,10 @@
 //! Action authority comes only from a direct player command and an explicit opt-in.
 use super::{Client, Job, RPC_LIMIT, Waiting, target::snapshot, worker::Candidate};
 use crate::{
-    connectors::morrowind::willingness::{self, FollowFacts, assess},
+    connectors::morrowind::{
+        quality,
+        willingness::{self, FollowFacts, assess_graded},
+    },
     dialogue::exact_command,
     director::{Actor, Decision, Intent, Observation, Pending, decide},
     ipc::Message,
@@ -135,6 +138,11 @@ impl Client {
         let turn = self.turn.as_mut().unwrap();
         turn.npc = id;
         turn.mark(1);
+        self.action_snapshot(intent, None)
+    }
+
+    pub(super) fn action_snapshot(&mut self, intent: Intent, grade: Option<i16>) -> Result<()> {
+        let turn = self.turn.as_ref().unwrap();
         let id = if intent == Intent::Follow {
             let mut request =
                 json!({"characterId":self.player,"maxDistanceMeters":15,"followNpcId":turn.npc});
@@ -144,7 +152,7 @@ impl Client {
         } else {
             self.request_snapshot()?
         };
-        self.waiting = Some(Waiting::ActionCheck(id, intent));
+        self.waiting = Some(Waiting::ActionCheck(id, intent, grade));
         Ok(())
     }
 
@@ -153,6 +161,7 @@ impl Client {
         snapshot_id: u64,
         intent: Intent,
         data: &Value,
+        grade: Option<i16>,
     ) -> Result<()> {
         if Instant::now() >= self.deadline {
             if intent == Intent::Follow {
@@ -192,13 +201,27 @@ impl Client {
                 return self.cancel();
             };
             let facts = follow_facts(data, id);
-            let reason = match assess(facts.as_ref(), request) {
-                Ok(reason) => reason,
-                Err(refusal) => {
-                    let code = serde_json::to_value(refusal)?;
-                    return self.refuse_follow(code.as_str().ok_or("invalid refusal")?);
-                }
+            let roll = if grade.is_some() {
+                quality::roll(turn.instance().unwrap_or(id), "follow")
+            } else {
+                1
             };
+            let reason =
+                match assess_graded(facts.as_ref(), request, grade.unwrap_or_default(), roll) {
+                    Ok(reason) => reason,
+                    Err(refusal) => {
+                        let code = serde_json::to_value(refusal)?;
+                        return self.refuse_follow(code.as_str().ok_or("invalid refusal")?);
+                    }
+                };
+            // A neutral score is still a completed assessment. Do not retry
+            // on a second snapshot or grade a request that failed a hard gate.
+            if self.live && grade.is_none() {
+                return self.submit(Job::GradeFollow {
+                    attempt: turn.question.clone(),
+                    name: label.clone(),
+                });
+            }
             payload["agreement"] = json!({"reason":reason,"npcId":id,"sessionId":self.channel.session_id(),"snapshotId":snapshot_id});
         }
         let id = self.send(kind, payload)?;
@@ -833,6 +856,64 @@ mod agreement_tests {
                     .unwrap()
                     .is_none()
             );
+        }
+    }
+
+    #[test]
+    fn one_worker_grade_requires_a_new_snapshot_even_when_neutral() {
+        for case in ["available", "busy", "replacement", "cancel"] {
+            let (mut client, id) = request(HELP, "en");
+            // Exercise live routing with the offline worker and no external I/O.
+            client.live = true;
+            reply(&mut client, "HarnessSnapshot", id, scene(facts()));
+            assert!(matches!(client.waiting, Some(Waiting::GradingFollow)));
+            assert!(actions(&client).is_empty());
+            let start = Instant::now();
+            let (generation, grade) = loop {
+                if let Some(result) = client.worker.result() {
+                    break result;
+                }
+                assert!(start.elapsed() < Duration::from_secs(2));
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            assert!(matches!(
+                grade,
+                Ok(crate::voice::worker::Output::FollowGrade(0))
+            ));
+            if case == "cancel" {
+                client.cancel().unwrap();
+            }
+            client.model(generation, grade).unwrap();
+            if case == "cancel" {
+                assert!(client.turn.is_none() && actions(&client).is_empty());
+                continue;
+            }
+            let check = client.channel.queue.back().unwrap();
+            assert_eq!(check.kind, "HarnessSnapshot");
+            let fresh = check.id;
+            assert_ne!(fresh, id);
+            reply(&mut client, "HarnessSnapshot", id, scene(facts()));
+            assert!(actions(&client).is_empty());
+            let mut view = scene(facts());
+            if case == "available" {
+                // A fresh snapshot with a guaranteed neutral pass keeps this test independent of the session roll.
+                view["characters"][1]["followFacts"]["speech"] = json!(100);
+            }
+            if case == "busy" {
+                view["characters"][1]["followFacts"]["busy"] = json!(true);
+            }
+            if case == "replacement" {
+                view = with_instance("0x2");
+            }
+            reply(&mut client, "HarnessSnapshot", fresh, view);
+            assert!(!matches!(client.waiting, Some(Waiting::GradingFollow)));
+            let commands = actions(&client);
+            if case == "available" {
+                assert_eq!(commands.len(), 1);
+                assert_eq!(commands[0].data["agreement"]["snapshotId"], fresh);
+            } else {
+                assert!(commands.is_empty());
+            }
         }
     }
 
