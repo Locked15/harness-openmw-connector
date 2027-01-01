@@ -1,62 +1,164 @@
--- Synthetic PLAYER observation. No activation or inventory writes are expected.
-local result, calls, blocked, clock = nil,0,false,0
+-- Test the shipped PLAYER script with synthetic observations. Only the fake
+-- engine below may change inventory, ownership, or the actor's crime level.
+package.path='openmw/project-harness/?.lua;'..package.path
 local mt={}
 local function v(x,y,z) return setmetatable({x=x,y=y,z=z},mt) end
 mt.__add=function(a,b)return v(a.x+b.x,a.y+b.y,a.z+b.z)end
 mt.__sub=function(a,b)return v(a.x-b.x,a.y-b.y,a.z-b.z)end
+mt.__mul=function(a,n)return v(a.x*n,a.y*n,a.z*n)end
 mt.__index={length=function(a)return math.sqrt(a.x^2+a.y^2+a.z^2) end}
 local function yes()return true end
 local function no()return false end
+local self,owner,item,items,result,calls,clock,mode,paused,blocked,occluded,enabled,history
+local inventory,bounty,record,check,frame,changed,load,run,ready
+local serial=0
 local function object(id)
-    return {cell='room',position=v(0,0,-40),count=1,enabled=true,recordId=id,isValid=yes,
-        owner={recordId='owner'},activateBy=function()calls=calls+1 end}
+    serial=serial+1
+    return {cell='room',recordId=id,id='id'..serial,position=v(0,0,-40),count=1,
+        owner={recordId='owner'},enabled=true,isValid=yes,
+        activateBy=function(obj,who)
+            assert(obj==item and who==self and not mode and not paused)
+            calls=calls+1
+        end}
 end
-local actor=object('owner')
-local item=object('ingred_bread_01')
-local self={object=object('player'),position=v(0,0,0),isActive=yes,cell='room'}
-function self.object:sendEvent(kind,data)
-    assert(kind=='ProjectHarnessTheftResult' and data.executed==false)
-    result=data.status
+
+local function setup()
+    calls,clock,mode,paused,blocked,occluded,enabled=0,0,nil,false,false,false,true
+    inventory,bounty,result,ready=2,6,nil,true
+    record='ingred_bread_01'
+    owner,item=object('owner'),object(record)
+    items={item}
+    self={object=object('player'),position=v(0,0,0),isActive=yes,cell='room'}
+    function self.object:sendEvent(kind,data)
+        assert(kind=='ProjectHarnessTheftResult')
+        assert(not result,'repeated result')
+        result=data
+    end
+    history={}
+    local p=package.loaded
+    p['openmw.core']={getRealTime=function()return clock end,isWorldPaused=function()return paused end}
+    p['openmw.self']=self
+    p['openmw.util']={vector3=v,vector2=v}
+    p['openmw.camera']={getPosition=function()return self.position end,
+        getViewTransform=function()return {apply=function(_,x)return x end} end,
+        viewportToWorldVector=function()return v(1,-1,-1)end}
+    p['openmw.types']={
+        Actor={isDead=function(obj)return obj.dead end,canMove=function()return ready end,
+            getKnockedDown=no,getStance=function()return 0 end,STANCE={Nothing=0},
+            inventory=function(who)
+                assert(who==self.object)
+                return {countOf=function(_,id)assert(id==record);return inventory end}
+            end},
+        NPC={objectIsInstance=function(obj)return obj==owner end,isWerewolf=no},
+        Ingredient={objectIsInstance=yes,record=function(o)return o end},
+        Player={objectIsInstance=function(obj)return obj==self.object end,
+            getControlSwitch=yes,CONTROL_SWITCH={Controls=1},getCrimeLevel=function()return bounty end},
+    }
+    p['openmw.interfaces']={UI={getMode=function()return mode end}}
+    p['openmw.nearby']={items=items,castRay=function()return {hit=blocked}end,
+        castRenderingRay=function()return {hit=true,hitObject=occluded and owner or item} end}
+    local processed={}
+    p['openmw.storage']={LIFE_TIME={GameSession=1},playerSection=function(name)
+        if name=='ProjectHarnessTheftIds' then
+            return {get=function(_,id)return processed[id]end,set=function(_,id,value)processed[id]=value end,
+                setLifeTime=function(_,lifetime)assert(lifetime==1)end}
+        end
+        if name=='ProjectHarnessResultIds' then return {get=function(_,id)return history[id]end} end
+        assert(name=='SettingsProjectHarnessDialogue')
+        return {get=function(_,key)assert(key=='enabled');return enabled end}
+    end}
+    p['scripts.project_harness.checks']=nil
+    local mod=dofile('openmw/project-harness/scripts/project_harness/theft.lua')
+    check=mod.eventHandlers.ProjectHarnessCheck
+    frame=mod.engineHandlers.onFrame
+    changed=mod.eventHandlers.UiModeChanged
+    load=mod.engineHandlers.onLoad
+    run=require('scripts.project_harness.checks').parse('11 theft 1 65 35 '..record)
+    run.actor=owner
+    history[run.id]=true
 end
-local p=package.loaded
-p['openmw.core']={getRealTime=function()return clock end,isWorldPaused=no}
-p['openmw.self']=self
-p['openmw.util']={vector3=v,vector2=v}
-p['openmw.camera']={getPosition=function()return self.position end,
-    getViewTransform=function()return {apply=function(_,x)return x end} end,
-    viewportToWorldVector=function()return v(1,-1,-1)end}
-p['openmw.types']={Actor={isDead=no,canMove=yes},NPC={objectIsInstance=yes,isWerewolf=no},
-    Ingredient={objectIsInstance=yes,record=function(o)return o end}}
-p['openmw.interfaces']={UI={getMode=function()return nil end}}
-local items={item}
-p['openmw.nearby']={items=items,castRay=function()return {hit=blocked}end,
-    castRenderingRay=function(_,to)return {hit=true,hitObject=items[to.x==0 and 1 or 2]} end}
-local mod=dofile('openmw/project-harness/scripts/project_harness/theft.lua')
-local e={id='11',actor=actor,verb='theft',grade=1,chance=65,roll=35,success=true,recordId=item.recordId}
-local function test(expect,delay)
-    result=nil
-    mod.eventHandlers.ProjectHarnessCheck(e)
-    clock=clock+(delay or 0)
-    mod.engineHandlers.onFrame()
-    assert(result==expect and calls==0)
+
+local function open()
+    mode='Dialogue'
+    changed({newMode=mode,arg=owner})
 end
-test('visible_only')
-test('refused',1)
-items[2]=object(e.recordId)
-items[2].position.x=5
-test('ambiguous')
-items[2]=nil
-blocked=true
-test('missing')
-blocked=false
-item.position.z=30
-test('missing')
-item.position.z=-40
-item.mwscript='quest'
-test('refused')
-item.mwscript=nil
-item.owner.recordId='other'
-test('refused')
-e.roll=99
-test('refused')
-print('Read-only item observation OK')
+local function close()
+    mode=nil
+    changed({oldMode='Dialogue'})
+end
+local function request()
+    open()
+    close()
+    check(run)
+    frame()
+end
+local function denied(status)
+    assert(result and result.status==(status or 'refused') and not result.executed)
+    assert(calls==0 and inventory==2 and bounty==6)
+end
+
+-- Ordinary dialogue, mere hover and submenu transitions must not arm a take.
+setup(); open(); close(); frame(); assert(calls==0 and not result)
+setup(); check(run); frame(); denied()
+setup(); open(); check(run); frame(); denied()
+setup(); open(); changed({oldMode='Dialogue',newMode='Travel'}); close(); check(run); denied()
+setup(); open(); close(); load(); check(run); denied()
+setup(); open(); close(); check(run); self.cell='other'; frame(); denied()
+setup(); open(); close(); check(run); clock=1; frame(); denied()
+setup(); open(); close(); check(run); load(); frame(); assert(calls==0 and not result)
+setup(); open(); close(); check(run); paused=true; frame(); assert(calls==0)
+clock=1; paused=false; frame(); denied()
+setup(); open(); close(); check(run); paused=true; frame(); assert(calls==0)
+clock=0.1; paused=false; frame(); check(run); frame(); assert(calls==1 and not result)
+item.count=0; inventory=inventory+1; frame(); assert(result.executed)
+setup(); item.activateBy=function()calls=calls+1; error('engine unavailable')end
+request();frame();assert(result.status=='unverified' and not result.executed and calls==1)
+setup(); open(); close(); check(run); mode='Inventory'; frame(); denied()
+
+for _,alter in ipairs({
+    function()run.roll=99 end, function()run.success=false end, function()run.grade=6 end,
+    function()run.roll=0 end, function()run.chance=101 end, function()run.grade=1.5 end,
+    function()run.actor=object('owner')end,function()run.recordId='gold_001'end,
+    function()history[run.id]=nil end,function()enabled=false end,function()ready=false end,
+    function()item.owner.recordId='other'end,function()item.owner.factionId='f'end,
+    function()item.globalVariable='permission'end,function()item.mwscript='quest'end,
+    function()item.count=2 end,function()owner.dead=true end,
+    function()owner.position.z=-280 end,
+}) do setup();alter();request();denied() end
+for _,alter in ipairs({
+    function()blocked=true end,function()occluded=true end,function()item.position.z=30 end,
+    function()item.position.x=100 end,function()item.position.z=-190 end,
+    function()item.cell='different'end,function()item.parentContainer=owner end,
+    function()item.enabled=false end,
+})do setup();alter();request();denied('missing')end
+setup();items[2]=object(record);request();denied('ambiguous')
+setup();open();items[1]=object(record);close();check(run);frame();denied()
+setup();open();items[2]=object(record);close();check(run);frame();denied('ambiguous')
+
+-- A delayed transition is observed exactly once, with and without a bounty.
+for _,fine in ipairs({0,5})do
+    setup();request()
+    assert(calls==1 and not result)
+    inventory=inventory+1
+    frame();assert(not result)
+    item.count=0
+    bounty=bounty+fine
+    frame();frame()
+    assert(result.executed and result.status=='taken' and result.inventoryDelta==1)
+    assert(result.removed and result.itemId==item.id and result.recordId==record)
+    assert(result.crimeBefore==6 and result.crimeAfter==6+fine)
+    result=nil;check(run);frame()
+    assert(calls==1 and not result)
+    load(); item.count=1; request()
+    assert(calls==1 and not result)
+end
+-- Veto, partial effects and inconsistent evidence must never cause a retry.
+for _,effect in ipairs({
+    function()end, function()item.count=0 end,function()inventory=3 end,
+    function()item.count=0;inventory=4 end, function()item.enabled=false;inventory=3 end,
+    function()self.cell='different' end,
+}) do
+    setup();request();effect();clock=3;frame();frame()
+    assert(calls==1 and result.status=='unverified' and not result.executed)
+end
+print('Player activation and independent transfer checks OK')

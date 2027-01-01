@@ -57,7 +57,7 @@ end
 local frame=load()
 local function check(bits, fields)
     local prefix, hex=root.name:match('^OMWSE_Dialogue_v1_([01]+)_([0-9a-f]+)$')
-    assert(bits==prefix and #fields==19)
+    assert(bits==prefix and (#fields==19 or #fields==20))
     assert(hex:gsub('..',function(s) return string.char(tonumber(s,16)) end)==table.concat(fields,'|'))
 end
 local values={'auto','','en','','','','','','','','','','','0','0','1','','0',''}
@@ -159,4 +159,20 @@ script.engineHandlers.onLoad()
 values[17]=''
 frame(.01)
 check('000',values)
+-- Identically named objects and restored slots never share a conversation.
+npc.id='0x10'
+values[20]='1:30783130'
+change('Dialogue',npc,'9,61,0,50','0')
+script.engineHandlers.onLoad()
+values[17],values[20]='',nil
+frame(.01)
+check('000',values)
+script=dofile(path..'scripts/project_harness/speaker.lua')
+values[20]='2:30783130'
+change('Dialogue',npc,'9,61,0,50','0')
+npc.id='0x11'
+values[20]='3:30783131'
+change('Dialogue',npc,'9,61,0,50','0')
+values[20]=nil
+change(nil,nil,'','0')
 print('Project Harness settings passed')

@@ -279,7 +279,13 @@ pub(super) fn render(provider: &Provider, job: &Job, budget: &mut Budget) -> Ans
         .iter()
         .map(|(question, reply)| json!({"visitor":question,"npc":reply}))
         .collect();
-    let data = json!({"prior_exchanges":exchanges,"required_terms":glossary,"name":locale::npc_name(job.english,&request.npc),"query":request.query,"original":request.original,"context":context,"selected":selected});
+    let appearance = job
+        .options
+        .as_ref()
+        .and_then(|o| o.outfit.as_ref())
+        .and(request.state.as_ref())
+        .map(|state| locale::text(job.english, state.reaction()));
+    let data = json!({"visible_impression":appearance,"prior_exchanges":exchanges,"required_terms":glossary,"name":locale::npc_name(job.english,&request.npc),"query":request.query,"original":request.original,"context":context,"selected":selected});
     let data = if let Some(kind) = service(job) {
         json!({"name":locale::npc_name(job.english,&request.npc),"service":kind,"interaction":request.kind.label()})
     } else {

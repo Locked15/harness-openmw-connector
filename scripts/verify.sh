@@ -41,3 +41,7 @@ lua tests/settings.lua
 for file in openmw/project-harness/scripts/project_harness/*.lua; do luac -p "$file"; done
 lua tests/approach_lua.lua
 lua tests/theft_lua.lua
+lua tests/strike_lua.lua
+lua tests/outfit_lua.lua
+for file in tests/balmora/scripts/harness_balmora/*.lua; do luac -p "$file"; done
+for file in tests/native-world/scripts/*/*.lua; do luac -p "$file"; done

@@ -11,13 +11,14 @@ local core, async = require('openmw.core'), require('openmw.async')
 local widgets = require('openmw.ui')
 local history = storage.playerSection('ProjectHarnessResultIds')
 history:setLifeTime(storage.LIFE_TIME.GameSession)
-local scene, widget, sequence = nil, nil, 0
+local scene, widget, context, sequence = nil, nil, nil, 0
 local function report(result, status)
     print('[HARNESS_CHECK] id='..result.id..' verb='..result.verb..' status='..status)
 end
 
 local function clear()
     if widget then widget:destroy(); widget=nil end
+    if context then context:destroy(); context=nil end
     scene=nil
     actor, cell, suspended = nil, nil, nil
     section:set('current', nil)
@@ -62,17 +63,74 @@ local function receive(view, text)
     report(r,'pending_close')
 end
 
+local function publish(text)
+    if not scene or not scene.serial then return end
+    local encoded=text:gsub('.',function(c) return string.format('%02x',c:byte()) end)
+    if context then context:destroy(); context=nil end
+    context=widgets.create{
+        type=widgets.TYPE.Widget,layer='Windows',
+        name=string.format('OMWSE_Dialogue_Context_v1_%d_%d_',scene.serial,scene.line)..encoded,
+        props={visible=false,ignorePointerEvents=true},
+    }
+end
+
+-- Use only the exact INFO selected by the engine for this actor. Keep the
+-- original history and its executable links entirely under OpenMW control.
+local function response(d)
+    if not scene or not scene.serial or ui.getMode()~='Dialogue' or not eligible()
+        or d.actor~=actor or d.type~='topic'
+        or storage.playerSection('SettingsProjectHarnessDialogue'):get('rewrite')~=true then return end
+    local record=core.dialogue.topic.records[d.recordId]
+    if not record then return end
+    for _,info in ipairs(record.infos) do
+        if info.id==d.infoId then
+            local line=info.text
+            if type(line)=='string' and #line<=2048 and line:find('%S')
+                and not line:find('[%c%%#@{}]') then
+                scene.line=scene.line+1
+                publish(line)
+            end
+            return
+        end
+    end
+end
+
 local function open()
     if not eligible() then return end
     sequence=sequence+1
-    local view={token=sequence,items={}}
+    local snap=section:getCopy('current')
+    local view={token=sequence,items={},serial=snap and snap.conversation and snap.conversation.serial,line=0}
     scene=view
     widget=widgets.create{
         type=widgets.TYPE.TextEdit,name='OMWSE_Dialogue_Result_v1',layer='Windows',
         props={visible=false,ignorePointerEvents=true},
         events={textChanged=async:callback(function(text) receive(view,text) end)},
     }
+    publish('')
     actor:sendEvent('ProjectHarnessProbe',{player=self.object,token=view.token})
+end
+
+-- Only currently equipped, visible gear and bounded public scene data
+-- are passed on. Unknown equipment is different from an empty outfit.
+local function visibleScene(player)
+    local rec=types.NPC.record(actor)
+    local sceneData={location=cell.name,profession=rec.class,race=rec.race}
+    local ok,outfit=pcall(function()
+        return require('scripts.project_harness.outfit').snapshot(player,actor)
+    end)
+    if ok then sceneData.outfit=outfit end
+    local count=0
+    for _,obj in ipairs(require('openmw.nearby').items) do
+        if obj:isValid() and obj.enabled and obj.cell==cell and not obj.parentContainer
+            and (obj.position-player.position):length()<=150 and types.Weapon.objectIsInstance(obj) then
+            local t=types.Weapon.record(obj).type
+            if t==types.Weapon.TYPE.AxeOneHand or t==types.Weapon.TYPE.AxeTwoHand then
+                count=math.min(2,count+1)
+            end
+        end
+    end
+    sceneData.axes=count
+    return sceneData
 end
 
 local function availability(data)
@@ -81,6 +139,8 @@ local function availability(data)
     local ok, facts=pcall(checks.facts,actor,self.object,data.busy)
     if ok and snapshot then
         snapshot.facts=facts
+        local observed,details=pcall(visibleScene,self.object)
+        if observed then snapshot.details=details end
         section:set('current',snapshot)
     end
 end
@@ -95,12 +155,23 @@ local function commit()
         else
             r.actor=actor
             self.object:sendEvent('ProjectHarnessCheck',r)
-            if r.verb~='theft' then
+            if r.verb~='theft' and r.verb~='strike' then
                 actor:sendEvent('ProjectHarnessApply',{player=self.object,token=scene.token,
                     text=item.text, issued=core.getRealTime()})
             end
         end
     end
+end
+
+-- Saved scripts can be reinstated in any order. Keep the serial out of
+-- save data and never use a display name as an object identifier.
+local function conversation()
+    local id = actor.id
+    if type(id)~='string' or not id:find('%S') or #id>128 or id:find('%c') then return end
+    local last = section:get('serial') or 0
+    if type(last)~='number' or last%1~=0 or last<0 or last>=2147483647 then return end
+    section:set('serial',last+1)
+    return {serial=last+1,instance=id}
 end
 
 local function changed(data)
@@ -119,6 +190,7 @@ local function changed(data)
     local player = self.object
     local ok, balmora = pcall(route)
     section:set('current', {
+        conversation=conversation(),
         speech=integer(function() return types.NPC.stats.skills.speechcraft(player).modified end),
         personality=integer(function() return types.Actor.stats.attributes.personality(player).modified end),
         reputation=integer(function() return types.NPC.stats.reputation(player).current end, 0),
@@ -128,9 +200,32 @@ local function changed(data)
     pcall(open)
 end
 
+-- Always report the observed outcome, including a partial pickup or a miss.
+local function outcome(event,action)
+    if type(event)~='table' or type(event.id)~='string' or not history:get(event.id) then return end
+    local status=event.status
+    local key='interrupted'
+    if action=='theft' then
+        if status=='taken' and event.executed and event.removed and event.inventoryDelta==1 then key='taken'
+        elseif status=='missing' then key='empty'
+        elseif status=='ambiguous' then key='ambiguous'
+        elseif event.activationRequested then key='uncertain' end
+    else
+        if status=='hit' or status=='contact' or status=='miss' then key=status
+        elseif event.attempted then key='uncertain'
+        elseif event.picked then key='held'
+        elseif status=='missing' or status=='not_visible' then key='empty'
+        elseif status=='unsafe_reach' then key='crowded' end
+    end
+    widgets.showMessage(core.l10n('ProjectHarness')('outcome_'..key))
+end
+
 clear()
 return {
-    eventHandlers={ProjectHarnessAvailability=availability, UiModeChanged=function(data)
+    eventHandlers={
+        ProjectHarnessTheftResult=function(e) outcome(e,'theft') end,
+        ProjectHarnessStrikeResult=function(e) outcome(e,'strike') end,
+        DialogueResponse=function(d) pcall(response,d) end, ProjectHarnessAvailability=availability, UiModeChanged=function(data)
         if not pcall(changed, data) then clear() end
     end},
     engineHandlers={onLoad=clear, onFrame=function()

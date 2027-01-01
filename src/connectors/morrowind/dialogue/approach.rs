@@ -20,6 +20,7 @@ pub(super) enum Check {
     Admire,
     Follow,
     Stop,
+    Strike,
     Theft(&'static str),
     Unsupported,
 }
@@ -32,6 +33,7 @@ impl Check {
             Self::Admire => "admire",
             Self::Follow => "follow",
             Self::Stop => "stop",
+            Self::Strike => "strike",
             Self::Theft(_) => "theft",
             Self::Unsupported => "refuse",
         }
@@ -62,18 +64,49 @@ pub(super) fn classify(r: &Request, native: bool, options: Option<&Settings>) ->
     let q = phrase(r, options);
     let words = locale::normalize(q);
     let has = |k| locale::mentions(&words, k);
+    let starts = |key| {
+        locale::terms(key).any(|verb| {
+            words
+                .strip_prefix(verb)
+                .is_some_and(|tail| tail.starts_with(' '))
+        })
+    };
     if q.contains(['[', ']']) {
         if !native {
             return world::effort(r).map(Check::Physical);
         }
-        let theft = q.starts_with('[')
+        let single = q.starts_with('[')
             && q.ends_with(']')
             && !q[1..q.len() - 1].contains(['[', ']', '?', '？'])
-            && has("check.steal")
             && !has("world_intent.throw")
-            && !has("world_intent.strike")
-            && !has("intent.negative");
-        return Some(if theft {
+            && !has("intent.negative")
+            && !has("check.hypothetical")
+            && !has("skeptic.report")
+            && !has("skeptic.other_target");
+        if !single {
+            return Some(Check::Unsupported);
+        }
+        // Never infer an attack from mentioning a weapon, a profession or a third party.
+        if has("world_intent.strike") {
+            let smith = options.and_then(|s| s.facts.as_ref()).is_some_and(|f| {
+                locale::terms("skeptic.smith_records").any(|id| id == f.actor) || f.smith
+            });
+            let targeted = (has("check.strike_you") && !has("skeptic.smith"))
+                || (smith && has("check.strike_smith") && !has("check.strike_you"));
+            return Some(
+                if targeted
+                    && has("world_noun.axe")
+                    && starts("check.grab")
+                    && !has("check.steal")
+                    && !has("check.ambiguous")
+                {
+                    Check::Strike
+                } else {
+                    Check::Unsupported
+                },
+            );
+        }
+        return Some(if starts("check.steal") {
             theft::item_id(&words)
                 .map(Check::Theft)
                 .unwrap_or(Check::Unsupported)
@@ -136,8 +169,15 @@ pub(super) fn grade(job: &Job, provider: &Provider, budget: &mut Budget) -> i16 
         .collect::<Vec<_>>()
         .join(", ");
     let context = format!(
-        "Listener {}. Visible dialogue options {}.",
-        job.request.npc, visible
+        "Listener {}. Scene {}. Nearby axe count {:?}. Visible options {}.",
+        job.request.npc,
+        if job.native {
+            job.request.context.as_str()
+        } else {
+            ""
+        },
+        job.options.as_ref().and_then(|o| o.axes),
+        visible
     );
     provider
         .score_approach(
@@ -182,6 +222,11 @@ pub(super) fn result(job: &Job, grade: i16) -> Option<(String, String)> {
     };
     let cap = |v: i16| v.clamp(0, 100);
     let roll = quality::roll(&f.actor, check.key());
+    let impression = job
+        .request
+        .state
+        .as_ref()
+        .map_or(0, |s| s.player.appearance);
     let base = match check {
         Check::Taunt | Check::Admire => {
             if f.busy {
@@ -195,8 +240,20 @@ pub(super) fn result(job: &Job, grade: i16) -> Option<(String, String)> {
             (50 + (cap(speech) - cap(f.resistance)) / 2
                 + (cap(personality) - 50) / 5
                 + emotional / 6
+                + impression
                 + reputation.clamp(-50, 50) / 5)
                 .clamp(0, 100)
+        }
+        Check::Strike => {
+            match opts.axes {
+                Some(0) => return refuse("check.no_axe"),
+                Some(1) => (),
+                _ => return refuse("check.unsupported"),
+            }
+            let Some([skill, strength]) = f.combat else {
+                return refuse("check.unsupported");
+            };
+            (35 + (2 * cap(skill) + cap(strength)) / 5 - cap(f.resistance) / 6).clamp(0, 100)
         }
         Check::Theft(_) => (20 + (3 * cap(f.sneak) + cap(f.intelligence)) / 5
             - cap(f.resistance) / 4)
@@ -218,7 +275,9 @@ pub(super) fn result(job: &Job, grade: i16) -> Option<(String, String)> {
                 observed_problem: false,
             };
             match willingness::eligible(&facts, phrase(&job.request, Some(opts))) {
-                Ok((Reason::Favor | Reason::KnownTheft, score)) => score,
+                Ok((Reason::Favor | Reason::KnownTheft, score)) => {
+                    (score + impression).clamp(0, 100)
+                }
                 Ok(_) => return refuse("voice.refusal.no_motive"),
                 Err(reason) => {
                     let key = serde_json::to_value(reason).ok()?;
@@ -231,6 +290,8 @@ pub(super) fn result(job: &Job, grade: i16) -> Option<(String, String)> {
     let out = quality::resolve(base, grade, roll);
     let item = if let Check::Theft(id) = check {
         format!(" {id}")
+    } else if check == Check::Strike {
+        " axe".to_string()
     } else {
         String::new()
     };
@@ -242,6 +303,8 @@ pub(super) fn result(job: &Job, grade: i16) -> Option<(String, String)> {
         (Check::Follow, true) => "line.follow_check",
         (Check::Follow, false) => "voice.refusal.unpersuaded",
         (Check::Stop, _) => "check.stop_request",
+        (Check::Strike, true) => "check.strike_attempt",
+        (Check::Strike, false) => "check.failed",
         (Check::Theft(_), true) => "check.inspect",
         (Check::Theft(_), false) => "check.failed",
         _ => return None,

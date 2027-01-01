@@ -89,19 +89,42 @@ local function facts(f)
             out[#out+1]=v and '1' or '0'
         end
     end
+    if type(f.axe)=='number' and type(f.strength)=='number' and type(f.smith)=='boolean' then
+        out[#out+1]=string.format('%d,%d,%d',f.axe,f.strength,f.smith and 1 or 0)
+    end
+    return table.concat(out,',')
+end
+local function identity(data)
+    if type(data)~='table' then return end
+    local n,id = data.serial,data.instance
+    if type(n)~='number' or n%1~=0 or n<1 or n>2147483647 then return end
+    if type(id)~='string' or not id:find('%S') or #id>128 or id:find('%c') then return end
+    return string.format('%d:', n)..id:gsub('.',hex)
+end
+local function details(view)
+    if not view then return end
+    local out={}
+    for _,key in ipairs({'location','profession','race'}) do
+        local v=view[key]
+        if type(v)~='string' or #v>128 or v:find('%c') then return end
+        out[#out+1]=v:gsub('.',hex)
+    end
+    out[4]=tostring(view.axes)
+    out[5]=view.outfit or ''
     return table.concat(out,',')
 end
 local function speakerFields()
     local data = speaker:getCopy('current')
     if type(data) ~= 'table' then return '', '0', '' end
+    local conversation = identity(data.conversation)
     local route = data.balmora == true and '1' or '0'
     local values = {}
     for _, key in ipairs({'speech','personality','reputation','disposition'}) do
         local n = data[key]
-        if type(n) ~= 'number' or n%1 ~= 0 or n < -32768 or n > 32767 then return '', route, '' end
+        if type(n) ~= 'number' or n%1 ~= 0 or n < -32768 or n > 32767 then return '', route, '', conversation end
         values[#values+1] = string.format('%d', n)
     end
-    return table.concat(values, ','), route, facts(data.facts)
+    return table.concat(values, ','), route, facts(data.facts), conversation
 end
 local root, last
 local function publish()
@@ -114,7 +137,11 @@ local function publish()
     for _, key in ipairs({'speech_enabled','rewrite','ai_drafts'}) do
         fields[#fields+1] = bit(key)
     end
-    fields[17], fields[18], fields[19] = speakerFields()
+    fields[17], fields[18], fields[19], fields[20] = speakerFields()
+    if fields[20] then
+        local detail=details(speaker:getCopy('current').details)
+        if detail and #table.concat(fields,'|')+#detail<2700 then fields[21]=detail end
+    end
     local name = 'OMWSE_Dialogue_v1_' .. bit('enabled') .. bit('hover') .. bit('draft')
         .. '_' .. table.concat(fields, '|'):gsub('.', hex)
     if last == name then return end
