@@ -1,11 +1,14 @@
--- Session-only player context for the current native dialogue.
+-- Scene context and an optional journal owned by the current save.
 local self = require('openmw.self')
 local types = require('openmw.types')
 local ui = require('openmw.interfaces').UI
 local storage = require('openmw.storage')
 local section = storage.playerSection('ProjectHarnessSpeaker')
 section:setLifeTime(storage.LIFE_TIME.GameSession)
-local actor, cell, suspended
+local actor, cell, suspended, sink
+local book=require('scripts.project_harness.journal').new()
+local options=storage.playerSection('SettingsProjectHarnessDialogue')
+local function remember() return options:get('remember')==true end
 local checks = require('scripts.project_harness.checks')
 local core, async = require('openmw.core'), require('openmw.async')
 local widgets = require('openmw.ui')
@@ -17,6 +20,7 @@ local function report(result, status)
 end
 
 local function clear()
+    if sink then sink:destroy(); sink=nil end
     if widget then widget:destroy(); widget=nil end
     if context then context:destroy(); context=nil end
     scene=nil
@@ -106,6 +110,20 @@ local function open()
         props={visible=false,ignorePointerEvents=true},
         events={textChanged=async:callback(function(text) receive(view,text) end)},
     }
+    if view.serial and snap.backlog and remember() then
+        local instance,record=snap.conversation.instance,actor.recordId
+        sink=widgets.create{
+            type=widgets.TYPE.TextEdit,layer='Windows',
+            name=string.format('OMWSE_Dialogue_Journal_v1_%d',view.serial),
+            props={visible=false,ignorePointerEvents=true},
+            events={textChanged=async:callback(function(text)
+                if view==scene and ui.getMode()=='Dialogue' and remember() and eligible()
+                    and actor.id==instance and actor.recordId==record then
+                    book:append(actor,text)
+                end
+            end)},
+        }
+    end
     publish('')
     actor:sendEvent('ProjectHarnessProbe',{player=self.object,token=view.token})
 end
@@ -189,8 +207,13 @@ local function changed(data)
     if not valid() then return clear() end
     local player = self.object
     local ok, balmora = pcall(route)
+    -- Freeze the export for the lifetime of this dialogue. A new answer
+    -- must never make MENU invalidate a follow-up that is already in flight.
+    local identity=conversation()
+    local backlog
+    if identity and remember() and eligible() then backlog=book:export(actor,identity.serial) end
     section:set('current', {
-        conversation=conversation(),
+        conversation=identity,backlog=backlog,
         speech=integer(function() return types.NPC.stats.skills.speechcraft(player).modified end),
         personality=integer(function() return types.Actor.stats.attributes.personality(player).modified end),
         reputation=integer(function() return types.NPC.stats.reputation(player).current end, 0),
@@ -228,7 +251,13 @@ return {
         DialogueResponse=function(d) pcall(response,d) end, ProjectHarnessAvailability=availability, UiModeChanged=function(data)
         if not pcall(changed, data) then clear() end
     end},
-    engineHandlers={onLoad=clear, onFrame=function()
+    engineHandlers={onLoad=function(data)
+        clear()
+        book:load(remember() and data or nil)
+    end, onSave=function()
+        if remember() then return book:save() end
+    end, onFrame=function()
+        if sink and not remember() then sink:destroy(); sink=nil end
         if actor and not suspended and ui.getMode() == 'Dialogue' and not valid() then clear() end
     end},
 }
