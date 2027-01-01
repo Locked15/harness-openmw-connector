@@ -66,7 +66,7 @@ local function group(name, keys, defaults)
 end
 
 group('Dialogue', {'enabled','hover','draft','ai_drafts','rewrite','witnesses','remember','field_enabled'},
-    {enabled=true, hover=true, draft=true, ai_drafts=true, rewrite=false, witnesses=true, remember=false, field_enabled=true})
+    {enabled=true, hover=true, draft=true, ai_drafts=true, rewrite=true, witnesses=true, remember=false, field_enabled=true})
 group('Connection', {'mode','profile'}, {})
 group('Models', models, {})
 group('Speech', {'speech_enabled','stt','tts','voice','embed'}, {speech_enabled=false})

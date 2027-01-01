@@ -5,7 +5,7 @@ use crate::providers::Provider;
 use serde_json::json;
 use std::time::Instant;
 
-fn plain(text: &str) -> bool {
+pub(super) fn plain(text: &str) -> bool {
     !text.trim().is_empty()
         && !text.contains(['#', '@', '{', '}', '[', ']', '<', '>', '`', '$', '%'])
         && !text.chars().any(char::is_control)
@@ -217,27 +217,7 @@ pub(super) fn valid(job: &Job, text: &str) -> bool {
         return false;
     }
     if job.request.kind == Kind::Rewrite {
-        let negative = |s: &str| locale::mentions(&locale::normalize(s), "guard.negative");
-        let numbers = |s: &str| {
-            s.split(|c: char| !c.is_ascii_digit())
-                .filter(|w| !w.is_empty())
-                .map(str::to_owned)
-                .collect::<Vec<_>>()
-        };
-        let original = &job.request.original;
-        for key in locale::keys("gloss_guard.") {
-            if locale::mentions(&locale::normalize(original), key)
-                && !locale::mentions(&locale::normalize(text), key)
-            {
-                return false;
-            }
-        }
-        if numbers(original) != numbers(text)
-            || negative(original) != negative(text)
-            || original.chars().count() > 500
-        {
-            return false;
-        }
+        return super::rewrite::grounded(job, text);
     }
     true
 }
@@ -358,7 +338,9 @@ pub(super) fn render(provider: &Provider, job: &Job, budget: &mut Budget) -> Ans
             "The visitor clicked a topic. Offer a brief in-character opening, without repeating, replacing or contradicting the game's answer."
         }
         Kind::Rewrite => {
-            "Use the required_terms glossary for exact game terminology. Rephrase ONLY the original reply in this NPC's voice. Preserve all facts, names, quest conditions, negations, uncertainty, numbers and units. Do not answer a new question. Return an empty string if this is impossible."
+            return super::rewrite::render(job, budget, |system, data, timeout| {
+                client.dialogue(system, data, timeout).ok()
+            });
         }
     };
     let invitation = match service(job) {
@@ -410,20 +392,6 @@ pub(super) fn render(provider: &Provider, job: &Job, budget: &mut Budget) -> Ans
         .into_iter()
         .rev()
         .collect();
-    if request.kind == Kind::Rewrite
-        && (request.original.chars().count() > 500 || !plain(&request.original))
-    {
-        return Answer::local(job);
-    }
-    let glossary: std::collections::BTreeMap<_, _> = locale::keys("gloss.")
-        .filter(|key| {
-            locale::mentions(
-                &locale::normalize(&request.original),
-                &key.replace("gloss.", "gloss_guard."),
-            )
-        })
-        .map(|k| (locale::text(true, k), locale::text(job.english, k)))
-        .collect();
     let exchanges: Vec<_> = job
         .history
         .iter()
@@ -435,7 +403,7 @@ pub(super) fn render(provider: &Provider, job: &Job, budget: &mut Budget) -> Ans
         .and_then(|o| o.outfit.as_ref())
         .and(request.state.as_ref())
         .map(|state| locale::text(job.english, state.reaction()));
-    let mut data = json!({"visible_impression":appearance,"prior_exchanges":exchanges,"required_terms":glossary,"name":locale::npc_name(job.english,&request.npc),"query":request.query,"original":request.original,"context":context,"selected":selected});
+    let mut data = json!({"visible_impression":appearance,"prior_exchanges":exchanges,"name":locale::npc_name(job.english,&request.npc),"query":request.query,"original":request.original,"context":context,"selected":selected});
     if request.kind == Kind::Ask && job.index.is_none() {
         conversation_facts(job, &mut data);
     }

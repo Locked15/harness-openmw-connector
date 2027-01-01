@@ -249,6 +249,10 @@ impl Settings {
         models.speech_enabled = self.speech_enabled;
     }
 
+    pub(super) fn allows_rewrite(&self) -> bool {
+        self.rewrite && !self.offline
+    }
+
     pub(super) fn provider(&self, default: &Path, live: bool) -> Result<Provider> {
         if !live || self.offline {
             return Ok(Provider::new(Profile::parse(replay::PROFILE)?, false)?);

@@ -14,7 +14,8 @@ local v2 = util.vector2
 local gold = util.color.rgb(0.95,0.79,0.52)
 local white = util.color.rgb(1,0.96,0.85)
 local editor = {}
-local deliver, current
+local deliver, current, covered
+local MODE_TIMEOUT, CONFIRM_TIMEOUT, MAX_GAP = 2, 15, 1.5
 
 local function free()
     return not I.UI.getMode() and not core.isWorldPaused() and not ui.getCursorVisible()
@@ -25,14 +26,38 @@ local function owns(state)
     return state.ownsMode and I.UI.getMode()=='Interface' and #I.UI.modes==1
 end
 
+-- Never remove a non-top Interface: OpenMW would pop and recreate every
+-- window above it, including a foreign dialogue with its own target.
+local function cleanup()
+    if not covered then return end
+    local modes=I.UI.modes
+    if modes[1]~='Interface' then covered=nil; return end
+    if #modes==1 and I.UI.getMode()=='Interface' then
+        -- The Lua stack can change before its queued UiModeChanged arrives.
+        -- Never pop an unrelated Interface just because the name matches.
+        if covered.returned then
+            covered=nil
+            I.UI.removeMode('Interface')
+        else
+            local now=core.getRealTime()
+            covered.deadline=covered.deadline or (now+MODE_TIMEOUT)
+            if now>=covered.deadline then covered=nil end
+        end
+    end
+end
+
 local function hide(state)
     if state.panel then state.panel:destroy(); state.panel=nil end
-    if owns(state) then I.UI.removeMode('Interface') end
+    if owns(state) then
+        I.UI.removeMode('Interface')
+    elseif state.ownsMode and I.UI.modes[1]=='Interface' and I.UI.modes[2] then
+        covered={by=I.UI.modes[2]}
+    end
     state.ownsMode=false
 end
 
 function editor.isOpen()
-    return current~=nil or pickup.busy()
+    return current~=nil or covered~=nil or pickup.busy()
 end
 
 function editor.close()
@@ -42,7 +67,48 @@ function editor.close()
     if state then hide(state) end
 end
 
-editor.onLoad=editor.close
+function editor.onLoad()
+    -- A mode visible after loading cannot belong to the previous scene.
+    covered=nil
+    if current then current.ownsMode=false end
+    editor.close()
+end
+
+-- addMode/removeMode change the Lua stack immediately. The engine can still
+-- decline an opening, or another window can intervene before the next tick.
+function editor.onModeChanged(event)
+    if covered then
+        if not event.newMode or not event.oldMode or I.UI.modes[1]~='Interface' then
+            covered=nil
+        elseif event.newMode=='Interface' then
+            if event.oldMode==covered.by and #I.UI.modes==1 then covered.returned=true
+            else covered=nil end
+        elseif I.UI.modes[2]~=covered.by or covered.returned then
+            covered=nil
+        end
+        return
+    end
+    local s=current
+    if not s then return end
+    if s.leaving then
+        if not s.closed and not event.newMode and event.oldMode=='Interface'
+            and not I.UI.getMode() and core.getRealTime()<s.deadline then s.closed=true
+        else editor.close() end
+    elseif not s.ready and event.newMode=='Interface' and not event.oldMode and owns(s) then
+        if core.getRealTime()>=s.deadline then
+            editor.close()
+            return ui.showMessage(L('field_unavailable'))
+        end
+        s.ready=true
+    else
+        -- A close/reopen can already have replaced our panel's mode when
+        -- the first event is delivered. Discard rather than pop that mode.
+        if not event.newMode or event.newMode=='Interface' or not event.oldMode then
+            s.ownsMode=false
+        end
+        editor.close()
+    end
+end
 
 function editor.init(callback)
     assert(type(callback)=='function')
@@ -94,7 +160,7 @@ local function draw(s)
                 keyPress=async:callback(function(key)
                     if current==s and not s.confirming and not s.leaving then
                         if key.code==input.KEY.Escape then editor.close()
-                        elseif key.code==input.KEY.Enter or key.code==input.KEY.NP_Enter then
+                        elseif s.ready and (key.code==input.KEY.Enter or key.code==input.KEY.NP_Enter) then
                             s.submit=true
                         end
                     end
@@ -127,6 +193,9 @@ local function open(target,question,onYes)
     -- somebody else's mode stack or change persistent control switches.
     I.UI.addMode('Interface',{windows={}})
     current=s
+    s.lastFrame=core.getRealTime()
+    s.deadline=s.lastFrame+MODE_TIMEOUT
+    if s.confirming then s.expires=s.lastFrame+CONFIRM_TIMEOUT end
     s.ownsMode=true
     draw(s)
     return true
@@ -149,7 +218,7 @@ end
 local function leave(s)
     hide(s)
     s.leaving=core.getSimulationTime()
-    s.deadline=core.getRealTime()+2
+    s.deadline=core.getRealTime()+MODE_TIMEOUT
 end
 
 local function submit(s)
@@ -169,6 +238,7 @@ local function submit(s)
         s.pickup=request
     end
     s.text,s.confirming=text,true
+    s.expires=core.getRealTime()+CONFIRM_TIMEOUT
     draw(s)
 end
 
@@ -182,7 +252,7 @@ function editor.onKeyPress(key)
     local s=current
     if s then
         if key.code==input.KEY.Escape then editor.close()
-        elseif not s.leaving and owns(s) then
+        elseif s.ready and not s.leaving and owns(s) then
             if s.confirming then
                 if s.armed and key.code==input.KEY.Y and unmodified(key) then s.accept=true end
             elseif key.code==input.KEY.Enter or key.code==input.KEY.NP_Enter then
@@ -191,7 +261,7 @@ function editor.onKeyPress(key)
         end
         return
     end
-    if key.code~=input.KEY.H or not unmodified(key) or not deliver or pickup.busy() or not free() then return end
+    if key.code~=input.KEY.H or not unmodified(key) or not deliver or editor.isOpen() or not free() then return end
     local ok,opened=pcall(function() return open(focus()) end)
     if not ok then editor.close() end
     if not ok or not opened then ui.showMessage(L('field_lost')) end
@@ -202,11 +272,18 @@ local function frame()
     local s=current
     if not s then return end
     if not valid(s) then return editor.close() end
+    local now=core.getRealTime()
+    if (s.expires and now>=s.expires) or ((s.confirming or s.submit or s.leaving)
+        and now-s.lastFrame>MAX_GAP) then
+        editor.close()
+        return ui.showMessage(L('field_expired'))
+    end
+    s.lastFrame=now
     if s.leaving then
         -- GUI focus follows the pointer. Require a fresh gameplay frame
         -- and the same instance under the crosshair after removing Interface.
-        if I.UI.getMode() or core.getRealTime()>=s.deadline then return editor.close() end
-        if not free() or core.getSimulationTime()<=s.leaving then return end
+        if I.UI.getMode() or now>=s.deadline then return editor.close() end
+        if not s.closed or not free() or core.getSimulationTime()<=s.leaving then return end
         current=nil
         if focus()~=s.target then return ui.showMessage(L('field_lost')) end
         if s.pickup then return pickup.activate(s.pickup) end
@@ -214,6 +291,13 @@ local function frame()
         return deliver(s.text,s.target)
     end
     if not owns(s) then return editor.close() end
+    if not s.ready then
+        if now>=s.deadline then
+            editor.close()
+            ui.showMessage(L('field_unavailable'))
+        end
+        return
+    end
     if s.confirming then
         if s.accept then return leave(s) end
         if not input.isKeyPressed(input.KEY.Y) then s.armed=true end
@@ -222,7 +306,9 @@ local function frame()
     end
 end
 
-function editor.onFrame()
+function editor.onFrame(disabled)
+    cleanup()
+    if disabled then return editor.close() end
     if (current or pickup.busy()) and not pcall(frame) then
         editor.close()
         if free() then ui.showMessage(L('field_unavailable')) end

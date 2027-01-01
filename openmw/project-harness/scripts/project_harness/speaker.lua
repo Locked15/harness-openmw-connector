@@ -6,9 +6,11 @@ local storage = require('openmw.storage')
 local section = storage.playerSection('ProjectHarnessSpeaker')
 section:setLifeTime(storage.LIFE_TIME.GameSession)
 local actor, cell, suspended, sink
-local book=require('scripts.project_harness.journal').new()
+local journal=require('scripts.project_harness.journal')
+local book=journal.new()
+local transcript,shown
 local channel=require('scripts.project_harness.field_channel')
-local recent=require('scripts.project_harness.journal').new()
+local recent=journal.new()
 local editor,pending,launch,permit,last
 local options=storage.playerSection('SettingsProjectHarnessDialogue')
 local function remember() return options:get('remember')==true end
@@ -63,6 +65,8 @@ local function report(result, status)
 end
 
 local function clear()
+    if transcript then transcript:destroy(); transcript=nil end
+    if shown then shown:destroy(); shown=nil end
     if pending then pending=nil; section:set('fieldReply',nil) end
     if permit then permit.widget:destroy(); permit=nil end
     if sink then sink:destroy(); sink=nil end
@@ -123,25 +127,118 @@ local function publish(text)
     }
 end
 
--- Use only the exact INFO selected by the engine for this actor. Keep the
--- original history and its executable links entirely under OpenMW control.
-local function response(d)
-    if not scene or not scene.serial or ui.getMode()~='Dialogue' or not eligible()
-        or d.actor~=actor or d.type~='topic'
-        or storage.playerSection('SettingsProjectHarnessDialogue'):get('rewrite')~=true then return end
-    local record=core.dialogue.topic.records[d.recordId]
-    if not record then return end
-    for _,info in ipairs(record.infos) do
-        if info.id==d.infoId then
-            local line=info.text
-            if type(line)=='string' and #line<=2048 and line:find('%S')
-                and not line:find('[%c%%#@{}]') then
-                scene.line=scene.line+1
-                publish(line)
-            end
-            return
-        end
+-- 0.52 sends IDs, not the rendered dialogue. Look up only the engine-selected
+-- INFO. On a disposition refusal executeTopic keeps the original topic ID.
+local function selectedInfo(topic,id)
+    if not topic then return end
+    for _,info in ipairs(topic.infos) do
+        if info.id==id then return info end
     end
+end
+
+-- Only resolve requested public fields. Never evaluate arbitrary globals,
+-- action bindings, scripts, or substitutions inside a replacement value.
+local function define(key,info)
+    if key=='cell' then return self.cell.name end
+    local who=key:sub(1,2)=='pc' and self.object or actor
+    if key=='name' or key=='pcname' then return types.NPC.record(who).name end
+    if key=='race' or key=='pcrace' then return types.NPC.races.records[types.NPC.record(who).race].name end
+    if key=='class' or key=='pcclass' then return types.NPC.classes.records[types.NPC.record(who).class].name end
+    if key=='faction' then return core.factions.records[types.NPC.record(actor).primaryFaction].name end
+    -- Result scripts can change rank or bounty before the event reaches Lua.
+    if info.resultScript and info.resultScript~='' then return end
+    if key=='pccrimelevel' then return string.format('%d',types.Player.getCrimeLevel(self.object)) end
+    if key=='rank' or key=='pcrank' or key=='pcnextrank' or key=='nextpcrank' then
+        local faction=types.NPC.record(actor).primaryFaction
+        local rank=types.NPC.getFactionRank(key=='rank' and actor or self.object,faction)
+        -- Lua ranks start at one. Both player forms use rank one for a nonmember.
+        if key=='pcrank' then rank=math.max(1,rank)
+        elseif key~='rank' then rank=math.min(10,rank+1) end
+        return core.factions.records[faction].ranks[rank].name
+    end
+end
+
+local function reference(d)
+    if type(d.recordId)~='string' or d.recordId=='' or type(d.infoId)~='string' or d.infoId=='' then return end
+    local topics=core.dialogue.topic.records
+    local topic=topics[d.recordId]
+    if not topic then return end
+    local info=selectedInfo(topic,d.infoId) or selectedInfo(topics['info refusal'],d.infoId)
+    if not info or type(info.text)~='string' or #info.text>8192 then return end
+    local safe=true
+    local line=info.text:gsub('[%%%^]([a-zA-Z0-9_]+)',function(word)
+        local value=define(word:lower(),info)
+        if type(value)~='string' or #value>512 or not value:find('%S') or value:find('[%c%%%^@#{}]') then
+            safe=false
+            return ''
+        end
+        return value
+    end)
+    -- Keep literal percentages, but not unresolved or malformed defines.
+    if not safe or (line..' '):gsub('%d%%([%s.,;:!?)%-])','%1'):find('[%%%^]') then return end
+    -- Match KeywordSearch::getDisplayName: discard only trailing DEL markers
+    -- inside explicit links. The actual clickable spans stay with the engine.
+    line=line:gsub('@([^@#]*)#',function(label)
+        label=label:gsub('\127+$','')
+        if not label:find('%S') then safe=false end
+        return label
+    end):gsub('[\t\r\n]+',' ')
+    if safe and #line<=2048 and line:find('%S') and not line:find('[%c@#{}]')
+        and not line:find('\194[\128-\159]') then return line end
+end
+
+local function response(d)
+    if not scene or scene.field or not scene.serial or ui.getMode()~='Dialogue' or not eligible()
+        or d.actor~=actor or d.type~='topic' or options:get('rewrite')~=true then return end
+    local ok,line=pcall(reference,d)
+    -- An empty update retires the pending reference without requesting a rewrite.
+    scene.line=scene.line+1
+    publish(ok and line or '')
+end
+
+-- OMWSE only transports text. OpenMW owns the scrollback, links, choices
+-- and window lifetime. Never fall back to a HUD message after a late reply.
+local function activeView(view)
+    return view==scene and ui.getMode()=='Dialogue' and eligible()
+        and actor.id==view.instance and actor.recordId==view.record
+end
+
+local function enqueueLine(view,wire)
+    if not activeView(view) or view.queued then return end
+    local entry=journal.line(wire,view.question,view.latest)
+    if not entry then return end
+    if entry.role=='r' and (not options:get('rewrite') or view.line<=view.question.line) then return end
+    entry.line=view.line
+    entry.received=core.getRealTime()
+    view.queued=entry
+end
+
+local function displayLine(view)
+    local entry=view.queued
+    view.queued=nil
+    if not activeView(view) or core.getRealTime()-entry.received>=1 or entry.line~=view.line then return end
+    if entry.role=='r' and options:get('rewrite')~=true then return end
+    local player=entry.role=='q'
+    local key=player and 'history_player' or (view.question.action and 'history_action' or 'history_npc')
+    local name=types.NPC.record(actor).name
+    if type(name)~='string' or not name:find('%S') or #name>512 or name:find('%c') then return end
+    local caption=core.l10n('ProjectHarness')(key,{name=name,text=entry.text})
+    -- WindowManager::messageBox expands MyGUI tags even in dialogue mode.
+    caption=caption:gsub('#','')
+    widgets.showMessage(caption,{showInDialogue=true})
+    if player then
+        view.question=entry
+    else
+        if remember() then book:append(actor,entry.id..' '..view.question.hex..' '..entry.hex) end
+        view.question=nil
+    end
+    view.latest=entry.id
+    if shown then shown:destroy() end
+    shown=widgets.create{
+        type=widgets.TYPE.Widget,layer='Windows',
+        name=string.format('OMWSE_Shown_v1_%d_%s_%s',view.serial,entry.id,entry.role),
+        props={visible=false,ignorePointerEvents=true},
+    }
 end
 
 local function open()
@@ -155,6 +252,15 @@ local function open()
         props={visible=false,ignorePointerEvents=true},
         events={textChanged=async:callback(function(text) receive(view,text) end)},
     }
+    if view.serial then
+        view.instance,view.record=snap.conversation.instance,actor.recordId
+        transcript=widgets.create{
+            type=widgets.TYPE.TextEdit,layer='Windows',
+            name=string.format('OMWSE_History_v1_%d',view.serial),
+            props={visible=false,ignorePointerEvents=true},
+            events={textChanged=async:callback(function(text) enqueueLine(view,text) end)},
+        }
+    end
     if view.serial and snap.backlog and remember() then
         local instance,record=snap.conversation.instance,actor.recordId
         sink=widgets.create{
@@ -372,7 +478,7 @@ end
 
 local function fieldFrame()
     if editor and editor.isOpen() then
-        if enabled() then editor.onFrame() else editor.close() end
+        editor.onFrame(not enabled())
     end
     if last and (last.untilTime<=core.getRealTime() or self.cell~=last.cell or not enabled()) then
         recent:load(nil); last=nil
@@ -394,6 +500,7 @@ local function abortField()
 end
 
 local function changed(data)
+    if editor and editor.isOpen() then editor.onModeChanged(data) end
     local intent=launch
     launch=nil
     if scene and not scene.field and data.oldMode=='Dialogue' and not data.newMode then commit() end
@@ -471,6 +578,7 @@ return {
         end
     end, onFrame=function()
         if (editor or pending or launch or permit) and not pcall(fieldFrame) then abortField() end
+        if scene and scene.queued then pcall(displayLine,scene) end
         if sink and not remember() then sink:destroy(); sink=nil end
         if actor and not suspended and ui.getMode() == 'Dialogue' and not valid() then clear() end
     end},
