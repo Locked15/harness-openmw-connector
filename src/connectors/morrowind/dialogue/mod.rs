@@ -475,7 +475,9 @@ impl Adapter {
                     .check
                     .is_some_and(|check| !matches!(check, approach::Check::Social(_)));
                 let mut text = match active {
-                    _ if local_check => Answer::local(&job),
+                    Some(p) if local_check => {
+                        lines::reaction(p, &job, &mut budget).unwrap_or_else(|| Answer::local(&job))
+                    }
                     None => Answer::local(&job),
                     Some(p) if matches!(job.request.kind, Kind::Click | Kind::Preview) => {
                         if job.options.as_ref().is_some_and(|s| !s.ai_drafts) {
@@ -733,7 +735,9 @@ impl Adapter {
                     };
                     if job.native {
                         if let Some((line, message)) = approach::result(job, grade) {
-                            text = line;
+                            if answer.source != "reaction" || message.is_empty() {
+                                text = line;
+                            }
                             event = message;
                         }
                     } else {
@@ -807,7 +811,7 @@ impl Adapter {
                         epoch: memory.epoch(),
                         actor,
                         question: job.request.query.clone(),
-                        reply: answer.text.clone(),
+                        reply: text.clone(),
                         published: Instant::now(),
                     });
                 }

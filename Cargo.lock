@@ -465,7 +465,7 @@ checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 [[package]]
 name = "harness-core"
 version = "0.1.0"
-source = "git+https://github.com/Locked15/project-harness.git?rev=f717f90b8569073fbe6a5ce49721f1b5f8882380#f717f90b8569073fbe6a5ce49721f1b5f8882380"
+source = "git+https://github.com/Locked15/project-harness.git?rev=a9b0972ebb4f730f9596265a81c65de85b53b2ba#a9b0972ebb4f730f9596265a81c65de85b53b2ba"
 dependencies = [
  "cpal",
  "libc",

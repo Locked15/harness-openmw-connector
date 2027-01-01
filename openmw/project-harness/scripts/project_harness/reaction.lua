@@ -68,7 +68,7 @@ local function start(r,player)
     if not p or p.target~=player or ai.getActiveTarget('Follow')~=player then return log(r,'unverified') end
     owned={player=player,cell=self.cell,package=p,untilTime=core.getRealTime()+30,
         previous=before and before.type or 'Idle'}
-    r.origin,r.goal=self.position,player.position
+    r.origin=self.position
     pending=r
     log(r,'package_started')
 end
@@ -116,7 +116,7 @@ local function verify(r,now)
     local moved=(self.position-r.origin):length()
     if r.verb=='follow' then
         if not owned or ai.getActiveTarget('Follow')~=p then return 'lost' end
-        if (r.origin-r.goal):length()-(self.position-r.goal):length()>7 then
+        if (r.origin-p.position):length()-(self.position-p.position):length()>7 then
             return 'following', ('units=%.2f'):format(moved)
         end
     else
