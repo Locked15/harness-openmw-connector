@@ -1,16 +1,16 @@
 -- Shared strict decoding. No caller-supplied stat, object handle or Lua expression.
 local types = require('openmw.types')
 local M = {}
-local verbs = {admire=true, taunt=true, follow=true, stop=true, theft=true}
+local verbs = {admire=true, taunt=true, follow=true, stop=true, theft=true,strike=true}
 function M.parse(s)
     if type(s) ~= 'string' or #s > 110 then return end
     local id, verb, grade, chance, roll, tail =
         s:match('^(%d+) ([a-z]+) (%-?%d) (%d+) (%d+)(.*)$')
     if not id or #id > 20 or not verbs[verb] then return end
     local record
-    if verb == 'theft' then
+    if verb == 'theft' or verb=='strike' then
         record = tail:match('^ ([a-z0-9_]+)$')
-        if not record or #record > 64 then return end
+        if not record or #record > 64 or (verb=='strike' and record~='axe') then return end
     elseif tail ~= '' then return end
     if #chance > 3 or #roll > 3 then return end
     grade, chance, roll = tonumber(grade), tonumber(chance), tonumber(roll)
@@ -56,7 +56,10 @@ function M.facts(npc, player, busy)
         favor = q.started and q.stage==100
     end
     local skills = types.NPC.stats.skills
-    return {record=npc.recordId, busy=busy, duty=duty, favor=favor, theft=theft,
+    local extra = skills.axe and types.Actor.stats.attributes.strength
+    return {axe=extra and int(skills.axe(player).modified),smith=class=='smith',
+        strength=extra and int(types.Actor.stats.attributes.strength(player).modified),
+        record=npc.recordId, busy=busy, duty=duty, favor=favor, theft=theft,
         intelligence=int(types.Actor.stats.attributes.intelligence(player).modified),
         resistance=int(skills.speechcraft(npc).modified), sneak=int(skills.sneak(player).modified)}
 end

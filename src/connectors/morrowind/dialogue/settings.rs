@@ -19,6 +19,8 @@ pub(super) struct Facts {
     pub favor: bool,
     pub theft: bool,
     pub sneak: i16,
+    pub combat: Option<[i16; 2]>,
+    pub smith: bool,
 }
 impl Facts {
     fn parse(value: &str) -> Option<Self> {
@@ -32,6 +34,7 @@ impl Facts {
             favor,
             theft,
             sneak,
+            extra @ ..,
         ] = fields.as_slice()
         else {
             return None;
@@ -45,7 +48,17 @@ impl Facts {
             "1" => Some(true),
             _ => None,
         };
+        let (combat, smith) = match extra {
+            [] => (None, false),
+            [axe, strength, smith] => (
+                Some([axe.parse().ok()?, strength.parse().ok()?]),
+                bit(smith)?,
+            ),
+            _ => return None,
+        };
         Some(Self {
+            combat,
+            smith,
             actor,
             intelligence: intelligence.parse().ok()?,
             resistance: resistance.parse().ok()?,
@@ -61,6 +74,8 @@ impl Facts {
 #[derive(Clone, Eq, PartialEq)]
 pub(super) struct Settings {
     pub(super) facts: Option<Facts>,
+    pub(super) axes: Option<u8>,
+    pub(super) outfit: Option<String>,
     pub(super) style: Option<[i16; 4]>,
     pub(super) balmora: bool,
     offline: bool,
@@ -160,6 +175,8 @@ impl Settings {
         }
         Some(Self {
             facts,
+            axes: None,
+            outfit: None,
             style,
             balmora,
             offline: match fields[0] {

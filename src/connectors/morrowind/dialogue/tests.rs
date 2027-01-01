@@ -244,6 +244,7 @@ fn blocked_provider_expires_locally() {
         world: world::World::default(),
         seen: HashSet::new(),
         pending: None,
+        native_history: Default::default(),
         awaiting_receipt: VecDeque::new(),
         english: true,
         outgoing,
@@ -806,4 +807,96 @@ fn same_speaker_and_action_keep_the_roll_across_languages_and_grades() {
                 .is_none()
         );
     }
+}
+
+#[test]
+fn bracketed_world_actions_require_explicit_intent_and_bound_targets() {
+    use approach::Check;
+    let mut s = Settings::parse(
+        "auto||en|||||||||||0|0|1|50,50,0,50|0|6d656c646f72,45,50,0,1,0,0,50,65,50,1",
+    )
+    .unwrap();
+    s.axes = Some(1);
+    let intent = |query: &str| approach::classify(&request("ask", query, &[]), true, Some(&s));
+    for q in [
+        "[I grab the axe and strike the smith.]",
+        "[Я хватаю топор, который валяется рядом и со всего размаху бью им по кузнецу]",
+        "[I take the axe and hit you.]",
+    ] {
+        assert_eq!(intent(q), Some(Check::Strike), "{q}");
+    }
+    for q in [
+        "[I steal the bread.]",
+        "[Я краду хлеб]",
+        "[I steal the bread as he turns away.]",
+    ] {
+        assert_eq!(intent(q), Some(Check::Theft("ingred_bread_01")), "{q}");
+    }
+    for q in [
+        "I steal the bread.",
+        "[I talk about stealing bread]",
+        "[Stop stealing bread]",
+        "[I grab the axe and strike the smith or the guard]",
+        "[I imagine I grab the axe and hit you]",
+        "[I steal the bread?]",
+        "[I steal the bread] [I steal the bread]",
+        "[Ты сказал, что я хватаю топор и бью кузнеца]",
+        "[Если я хватаю топор и бью кузнеца]",
+        "I grab the axe and strike the smith.",
+    ] {
+        assert!(
+            !matches!(intent(q), Some(Check::Theft(_) | Check::Strike)),
+            "{q}"
+        );
+    }
+    let mut job = Job::new(
+        request("ask", "[I grab the axe and strike the smith.]", &[]),
+        true,
+    );
+    job.check = Some(Check::Strike);
+    for count in [0, 1, 2] {
+        s.axes = Some(count);
+        job.options = Some(s.clone());
+        let (line, event) = approach::result(&job, 5).unwrap();
+        assert_eq!(event.ends_with(" axe"), count == 1);
+        if count == 0 {
+            assert_eq!(line, locale::text(true, "check.no_axe"));
+        }
+    }
+    let f = s.facts.as_mut().unwrap();
+    f.actor = "fargoth".to_string();
+    f.smith = false;
+    assert_eq!(
+        approach::classify(&job.request, true, Some(&s)),
+        Some(Check::Unsupported)
+    );
+}
+
+#[test]
+fn native_outfit_absent_is_different_from_nothing_worn() {
+    let mut options =
+        Settings::parse("auto||en|||||||||||0|0|1|50,50,0,50|0|6d656c646f72,45,50,0,1,0,0,50")
+            .unwrap();
+    assert_eq!(
+        social::Snapshot::from_menu(&options)
+            .unwrap()
+            .player
+            .appearance,
+        0
+    );
+    options.outfit = Some("-".into());
+    let bare = social::Snapshot::from_menu(&options)
+        .unwrap()
+        .player
+        .appearance;
+    options.outfit = Some("-;1 8000 100 100 74657374;2 6000 80 100 6c656773".into());
+    assert!(
+        social::Snapshot::from_menu(&options)
+            .unwrap()
+            .player
+            .appearance
+            > bare
+    );
+    options.outfit = Some("-;1 1 1 90 61;1 1 1 90 61".into());
+    assert!(social::Snapshot::from_menu(&options).is_none());
 }

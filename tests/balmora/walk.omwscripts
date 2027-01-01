@@ -1,0 +1,2 @@
+GLOBAL: scripts/harness_balmora/setup.lua
+PLAYER: scripts/harness_balmora/observe.lua

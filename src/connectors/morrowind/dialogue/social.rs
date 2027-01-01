@@ -20,7 +20,7 @@ impl Snapshot {
     pub(super) fn from_menu(options: &super::Settings) -> Option<Self> {
         let [speech, personality, reputation, disposition] = options.style?;
         let facts = options.facts.as_ref()?;
-        Some(Self {
+        let mut state = Self {
             actor: facts.actor.clone(),
             player: Speaker {
                 speech,
@@ -32,7 +32,19 @@ impl Snapshot {
             disposition,
             resistance: facts.resistance,
             ..Default::default()
-        })
+        };
+        if let Some(gear) = &options.outfit {
+            let mut rows = gear.split(';');
+            let faction = rows.next()?;
+            if faction != "-" {
+                state.faction = decode(faction, 128)?;
+            }
+            for row in rows {
+                state.equip(row)?;
+            }
+            state.player.appearance = state.impression().bonus;
+        }
+        Some(state)
     }
 
     pub(super) fn parse(text: &str) -> Option<Self> {
@@ -98,7 +110,7 @@ impl Snapshot {
     fn impression(&self) -> appearance::Impression {
         appearance::assess(&self.items, &self.faction)
     }
-    fn reaction(&self) -> &'static str {
+    pub(super) fn reaction(&self) -> &'static str {
         let view = self.impression();
         match view.coverage {
             Coverage::Bare => "look.bare",
@@ -157,6 +169,9 @@ pub(super) fn line(job: &Job, _provider: &Provider, _budget: &mut Budget) -> Str
         return line("social.unavailable");
     };
     let Some(Mode::Check(approach)) = intent(&job.request) else {
+        if job.native && job.options.as_ref().is_none_or(|o| o.outfit.is_none()) {
+            return line("look.unknown");
+        }
         let message = state.reaction();
         if job.request.kind == Kind::Look && message == "look.plain" {
             return String::new();
@@ -173,7 +188,9 @@ pub(super) fn line(job: &Job, _provider: &Provider, _budget: &mut Budget) -> Str
     }
     let view = state.impression();
     let mut player = state.player;
-    player.appearance = view.bonus;
+    if !job.native || job.options.as_ref().is_some_and(|o| o.outfit.is_some()) {
+        player.appearance = view.bonus;
+    }
     // Seed once per client session. A new request ID, a translation or a
     // paraphrase must not reroll a negotiation with the same counterpart.
     use std::hash::{BuildHasher, RandomState};

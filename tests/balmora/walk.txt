@@ -1,0 +1,12 @@
+@scene
+I go by {}. Is it always this busy around here?
+@walk
+Suncrest
+Briarleaf
+Ivybell
+Meadowlark
+Dawnmist
+Flintlock
+Rainpetal
+
+Can you repeat the nickname I just gave you?

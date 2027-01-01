@@ -2,6 +2,7 @@
 mod approach;
 mod language;
 mod lines;
+mod native_history;
 mod settings;
 mod theft;
 mod transactions;
@@ -425,6 +426,7 @@ impl Drop for Worker {
 struct Adapter {
     live: bool,
     library: bool,
+    native_history: native_history::History,
     awaiting_receipt: VecDeque<Exchange>,
     world: world::World,
     seen: HashSet<String>,
@@ -475,6 +477,11 @@ impl Adapter {
                     .check
                     .is_some_and(|check| !matches!(check, approach::Check::Social(_)));
                 let mut text = match active {
+                    // For a native menu selection the engine supplies the actual INFO.
+                    // Never pay for a speculative response before the service or script.
+                    _ if job.native && job.index.is_some() && job.request.kind == Kind::Ask => {
+                        Answer::local(&job)
+                    }
                     Some(p) if local_check => {
                         lines::reaction(p, &job, &mut budget).unwrap_or_else(|| Answer::local(&job))
                     }
@@ -505,6 +512,7 @@ impl Adapter {
             live,
             library: false,
             world: world::World::default(),
+            native_history: Default::default(),
             awaiting_receipt: VecDeque::new(),
             seen: HashSet::new(),
             pending: None,
@@ -528,6 +536,7 @@ impl Adapter {
     fn clear_branch(&mut self, branch: Option<String>) {
         self.pending = None;
         self.awaiting_receipt.clear();
+        self.native_history.clear();
         self.world = world::World::default();
         self.world.branch = branch;
     }
@@ -578,20 +587,12 @@ impl Adapter {
             }
             self.seen.insert(id.to_string());
             self.pending = None;
-            let (request_body, options) = if self.library
-                && let Some((before, hex)) = body.rsplit_once("\noptions.v1 ")
-            {
-                let Some(settings) = decode(hex.strip_suffix('\n').unwrap_or(hex), 2700)
-                    .and_then(|s| Settings::parse(&s))
-                else {
-                    send(dir, id, None, "", "")?;
-                    return Ok(());
-                };
-                (&body[..before.len() + 1], Some(settings))
+            let parsed = if self.library {
+                self.native_history.begin(&body, memory)?
             } else {
-                (body.as_str(), None)
+                Request::parse(&body).map(|request| (request, None))
             };
-            let Some(mut request) = Request::parse(request_body) else {
+            let Some((mut request, options)) = parsed else {
                 send(dir, id, None, "", "")?;
                 return Ok(());
             };
@@ -602,7 +603,12 @@ impl Adapter {
                 {
                     request.state = Some(data);
                 }
-                if !matches!(request.kind, Kind::Preview | Kind::Click | Kind::Ask) {
+                if request.kind == Kind::Rewrite {
+                    if !options.as_ref().is_some_and(|p| p.rewrite) || !request.actions.is_empty() {
+                        send(dir, id, None, "", "")?;
+                        return Ok(());
+                    }
+                } else if !matches!(request.kind, Kind::Preview | Kind::Click | Kind::Ask) {
                     return Ok(());
                 }
             } else if !matches!(
@@ -676,11 +682,18 @@ impl Adapter {
             }
             job.options = options;
             job.trust = trust;
-            if matches!(job.request.kind, Kind::Ask | Kind::Rewrite)
-                && job.index.is_none()
-                && let Some(actor) = job.request.memory_key()
-            {
-                job.history = memory.recent_turns(&actor)?;
+            if matches!(job.request.kind, Kind::Ask | Kind::Rewrite) && job.index.is_none() {
+                if self.library {
+                    job.history = self.native_history.recent(memory)?;
+                    eprintln!(
+                        "context turns={} gear={} location={}",
+                        job.history.len(),
+                        job.options.as_ref().is_some_and(|s| s.outfit.is_some()),
+                        !job.request.context.is_empty()
+                    );
+                } else if let Some(actor) = job.request.memory_key() {
+                    job.history = memory.recent_turns(&actor)?;
+                }
             }
             self.pending = Some(Pending {
                 snapshot: body.clone(),
@@ -798,22 +811,22 @@ impl Adapter {
                     }
                 }
                 send(dir, id, job.index, &text, &event)?;
-                if job.request.kind == Kind::Ask
-                    && job.index.is_none()
-                    && !text.is_empty()
-                    && let Some(actor) = job.request.memory_key()
-                {
-                    if self.awaiting_receipt.len() == 32 {
-                        self.awaiting_receipt.pop_front();
+                if job.request.kind == Kind::Ask && job.index.is_none() && !text.is_empty() {
+                    if self.library {
+                        self.native_history.published(&job.request, &text);
+                    } else if let Some(actor) = job.request.memory_key() {
+                        if self.awaiting_receipt.len() == 32 {
+                            self.awaiting_receipt.pop_front();
+                        }
+                        self.awaiting_receipt.push_back(Exchange {
+                            id: id.to_owned(),
+                            epoch: memory.epoch(),
+                            actor,
+                            question: job.request.query.clone(),
+                            reply: text.clone(),
+                            published: Instant::now(),
+                        });
                     }
-                    self.awaiting_receipt.push_back(Exchange {
-                        id: id.to_owned(),
-                        epoch: memory.epoch(),
-                        actor,
-                        question: job.request.query.clone(),
-                        reply: text.clone(),
-                        published: Instant::now(),
-                    });
                 }
                 {
                     use std::io::Write;
