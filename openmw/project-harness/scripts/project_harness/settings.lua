@@ -64,8 +64,8 @@ local function group(name, keys, defaults)
         description=name .. 'Help', order=#groups, permanentStorage=true, settings=settings}
 end
 
-group('Dialogue', {'enabled','hover','draft','ai_drafts','rewrite'},
-    {enabled=true, hover=true, draft=true, ai_drafts=true, rewrite=false})
+group('Dialogue', {'enabled','hover','draft','ai_drafts','rewrite','remember'},
+    {enabled=true, hover=true, draft=true, ai_drafts=true, rewrite=false, remember=false})
 group('Connection', {'mode','profile'}, {})
 group('Models', models, {})
 group('Speech', {'speech_enabled','stt','tts','voice','embed'}, {speech_enabled=false})
@@ -139,8 +139,17 @@ local function publish()
     end
     fields[17], fields[18], fields[19], fields[20] = speakerFields()
     if fields[20] then
-        local detail=details(speaker:getCopy('current').details)
+        local current=speaker:getCopy('current')
+        local detail=details(current.details)
         if detail and #table.concat(fields,'|')+#detail<2700 then fields[21]=detail end
+        local backlog=current.backlog
+        if get('remember')==true and get('enabled')==true and type(backlog)=='string'
+            and not backlog:find('[^0-9a-fv:;,]') then
+            local base=#table.concat(fields,'|')+(fields[21] and 0 or 1)
+            if base<=2700 and base+1+#backlog<=16000 then
+                fields[21],fields[22]=fields[21] or '',backlog
+            end
+        end
     end
     local name = 'OMWSE_Dialogue_v1_' .. bit('enabled') .. bit('hover') .. bit('draft')
         .. '_' .. table.concat(fields, '|'):gsub('.', hex)

@@ -1,0 +1,3 @@
+GLOBAL: scripts/harness_chronicle/setup.lua
+MENU: scripts/harness_chronicle/menu.lua
+PLAYER: scripts/harness_chronicle/observe.lua

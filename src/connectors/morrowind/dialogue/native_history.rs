@@ -12,6 +12,8 @@ struct Session {
     epoch: u64,
     key: String,
     pending: Option<Published>,
+    // The UI can repeat the same snapshot with every hover. Never replay it.
+    validated_export: Option<String>,
 }
 
 struct Published {
@@ -48,6 +50,34 @@ struct Envelope<'a> {
     settings: Option<Settings>,
     identity: Option<Identity>,
     receipt: Option<&'a str>,
+    export: Option<String>,
+}
+
+// Decode the whole batch before committing even the first pair to memory.
+fn saved_turns(payload: &str) -> Option<Vec<(String, String)>> {
+    let field = |hex: &str, limit| {
+        if hex.bytes().any(|b| b.is_ascii_uppercase()) {
+            return None;
+        }
+        decode(hex, limit).filter(|s| !s.trim().is_empty() && !s.chars().any(char::is_control))
+    };
+    let mut turns = Vec::new();
+    let mut bytes = 0;
+    if !payload.is_empty() {
+        for pair in payload.split(';') {
+            if turns.len() == 6 {
+                return None;
+            }
+            let (q, a) = pair.split_once(',')?;
+            let (question, answer) = (field(q, 4096)?, field(a, 2048)?);
+            bytes += question.len() + answer.len();
+            if bytes > 6144 {
+                return None;
+            }
+            turns.push((question, answer));
+        }
+    }
+    Some(turns)
 }
 
 fn parse(body: &str) -> Option<Envelope<'_>> {
@@ -57,20 +87,42 @@ fn parse(body: &str) -> Option<Envelope<'_>> {
             settings: None,
             identity: None,
             receipt: None,
+            export: None,
         });
     };
-    let raw = decode(hex.strip_suffix('\n').unwrap_or(hex), 2700)?;
+    let raw = decode(hex.strip_suffix('\n').unwrap_or(hex), 16000)?;
+    let (raw, saved) = match raw.split('|').count() {
+        22 => {
+            let (base, last) = raw.rsplit_once('|')?;
+            (base, Some(last))
+        }
+        0..=21 => (raw.as_str(), None),
+        _ => return None,
+    };
+    if raw.len() > 2700 {
+        return None;
+    }
     let (raw, details) = if raw.split('|').count() == 21 {
         let (raw, last) = raw.rsplit_once('|')?;
-        (raw, Some(last))
-    } else {
-        (raw.as_str(), None)
-    };
-    let (base, identity) = if raw.split('|').count() == 20 {
-        let (base, field) = raw.rsplit_once('|')?;
-        (base, Some(Identity::parse(field)?))
+        (raw, (!last.is_empty() || saved.is_none()).then_some(last))
     } else {
         (raw, None)
+    };
+    let (base, identity, export) = if raw.split('|').count() == 20 {
+        let (base, field) = raw.rsplit_once('|')?;
+        let identity = Identity::parse(field)?;
+        let payload = match saved {
+            Some(data) => Some(
+                data.strip_prefix("v1:")?
+                    .strip_prefix(field)?
+                    .strip_prefix(':')?
+                    .to_owned(),
+            ),
+            None => None,
+        };
+        (base, Some(identity), payload)
+    } else {
+        (raw, None, None)
     };
     let mut settings = Settings::parse(base)?;
     let (rows, receipt) = if let Some((rows, id)) = before.rsplit_once("\nreceipt.v1 ") {
@@ -116,6 +168,7 @@ fn parse(body: &str) -> Option<Envelope<'_>> {
         settings: Some(settings),
         identity,
         receipt,
+        export,
     })
 }
 
@@ -138,20 +191,43 @@ impl History {
             // GameSession sequence is independent of the save slot. Native
             // conversations have their own namespace, even for the same object.
             let key = format!("\u{1e}native:{}:{}", identity.sequence, identity.instance);
+            let mut turns = Vec::new();
+            if let Some(payload) = input.export.as_deref()
+                && !self
+                    .active
+                    .as_ref()
+                    .is_some_and(|s| s.key == key && s.validated_export.as_deref() == Some(payload))
+            {
+                let Some(decoded) = saved_turns(payload) else {
+                    self.clear();
+                    return Ok(None);
+                };
+                turns = decoded;
+            }
             if identity.sequence > self.highest {
                 self.highest = identity.sequence;
+                self.clear();
+                for (question, reply) in turns {
+                    memory.remember_turn(&key, &question, &reply)?;
+                }
                 self.active = Some(Session {
                     key,
                     epoch: memory.epoch(),
                     pending: None,
+                    validated_export: input.export,
                 });
             } else if let Some(active) = self.active.as_mut() {
                 if active.key != key || active.epoch != memory.epoch() {
                     self.clear();
-                } else if let Some(published) = active.pending.take()
-                    && input.receipt == Some(published.id.as_str())
-                {
-                    memory.remember_turn(&active.key, &published.question, &published.reply)?;
+                } else {
+                    // A changed export cannot authorize a live answer; only
+                    // the UI receipt for this exact publication can do so.
+                    active.validated_export = input.export;
+                    if let Some(published) = active.pending.take()
+                        && input.receipt == Some(published.id.as_str())
+                    {
+                        memory.remember_turn(&active.key, &published.question, &published.reply)?;
+                    }
                 }
             }
         } else {
@@ -214,6 +290,168 @@ mod tests {
             hex("Services"),
             hex(&fields)
         )
+    }
+
+    fn saved(scope: &str, pairs: &[(&str, &str)]) -> String {
+        let payload = pairs
+            .iter()
+            .map(|(q, a)| format!("{},{}", hex(q), hex(a)))
+            .collect::<Vec<_>>()
+            .join(";");
+        format!("{scope}||v1:{scope}:{payload}")
+    }
+
+    #[test]
+    fn reloading_the_same_actor_imports_only_the_selected_save() -> Result<()> {
+        let mut history = History::default();
+        let mut memory = Memory::open(":memory:")?;
+        memory.save("harbor")?;
+        memory.save("market")?;
+        for (sequence, slot, answer) in [
+            (1, "harbor", "На пристани."),
+            (2, "market", "На рынке."),
+            (3, "harbor", "На пристани."),
+        ] {
+            memory.load_checkpoint(Some(slot))?;
+            let scope = saved(&format!("{sequence}:30783130"), &[("Где мы?", answer)]);
+            let body = wire(
+                sequence,
+                "ask",
+                "What did you say?",
+                &scope,
+                Some(sequence - 1),
+            );
+            let (request, _) = history.begin(&body, &mut memory)?.unwrap();
+            assert_eq!(
+                history.recent(&memory)?,
+                [("Где мы?".into(), answer.into())]
+            );
+            history.published(&request, "Unconfirmed answer from the previous load");
+        }
+        let other = saved("4:30783131", &[]);
+        let (request, _) = history
+            .begin(&wire(4, "ask", "Hello", &other, Some(3)), &mut memory)?
+            .unwrap();
+        assert_eq!(request.npc, "Hlaalu Guard");
+        assert!(history.recent(&memory)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn preview_can_seed_history_but_only_a_receipt_can_extend_it() -> Result<()> {
+        let mut history = History::default();
+        let mut memory = Memory::open(":memory:")?;
+        let scope = saved("1:31", &[("First", "One"), ("Second", "Two")]);
+        let with_details = scope.replace("||", "|61,62,63,0,-|");
+        let (_, prefs) = history
+            .begin(
+                &wire(1, "preview", "Services", &with_details, None),
+                &mut memory,
+            )?
+            .unwrap();
+        assert_eq!(prefs.unwrap().outfit.as_deref(), Some("-"));
+        let (ask, _) = history
+            .begin(&wire(2, "ask", "Third", &scope, None), &mut memory)?
+            .unwrap();
+        assert_eq!(history.recent(&memory)?.len(), 2);
+        history.published(&ask, "Three");
+        let updated = saved("1:31", &[("Third", "Three")]);
+        history.begin(
+            &wire(3, "click", "Services", &updated, Some(2)),
+            &mut memory,
+        )?;
+        history.begin(&wire(4, "ask", "Next", &updated, Some(2)), &mut memory)?;
+        assert_eq!(
+            history.recent(&memory)?,
+            [
+                ("First".into(), "One".into()),
+                ("Second".into(), "Two".into()),
+                ("Third".into(), "Three".into())
+            ]
+        );
+        let late = saved("1:31", &[("Unconfirmed", "Never shown")]);
+        history.begin(&wire(5, "ask", "Next", &late, None), &mut memory)?;
+        assert_eq!(history.recent(&memory)?.len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_exports_are_rejected_as_a_whole() -> Result<()> {
+        let mut history = History::default();
+        let mut memory = Memory::open(":memory:")?;
+        for export in [
+            "",
+            "v2:1:31:",
+            "v1:2:31:61,62",
+            "v1:1:32:61,62",
+            "v1:1:3131:61,62",
+            "v1:1:31:,61",
+            "v1:1:31:61,",
+            "v1:1:31:61,62;",
+            "v1:1:31:61,62;;61,62",
+            "v1:1:31:61,62,63",
+            "v1:1:31:61,62;61",
+            "v1:1:31:61,62;61,ff",
+            "v1:1:31:61,6A",
+            "v1:1:31:6,62",
+            "v1:1:31:00,62",
+            "v1:1:31:c285,62",
+            "v1:1:31:61,0a",
+            "v1:1:31:61,62|",
+        ] {
+            let body = wire(1, "ask", "Hello", &format!("1:31||{export}"), None);
+            assert!(history.begin(&body, &mut memory)?.is_none(), "{export}");
+        }
+        assert!(memory.recent_turns("\u{1e}native:1:1")?.is_empty());
+        assert!(
+            history
+                .begin(
+                    &wire(2, "ask", "Hello", &saved("1:31", &[]), None),
+                    &mut memory
+                )?
+                .is_some()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn export_limits_count_decoded_bytes_not_characters() -> Result<()> {
+        let large = "я".repeat(2048);
+        let answer = "🪶".repeat(512);
+        for (pairs, valid) in [
+            (vec![("q", "a"); 6], true),
+            (vec![("q", "a"); 7], false),
+            (vec![(large.as_str(), answer.as_str())], true),
+            (vec![(large.as_str(), answer.as_str()), ("q", "a")], false),
+            (vec![(&format!("{large}x"), "a")], false),
+            (vec![("q", &format!("{answer}x"))], false),
+        ] {
+            let mut memory = Memory::open(":memory:")?;
+            let mut history = History::default();
+            let body = wire(1, "ask", "Hello", &saved("1:31", &pairs), None);
+            assert_eq!(history.begin(&body, &mut memory)?.is_some(), valid);
+            assert_eq!(
+                history.recent(&memory)?.len(),
+                if valid { pairs.len() } else { 0 }
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn export_cannot_expand_the_settings_budget() {
+        let config = format!(
+            "offline||en|{}||||35,40,0,50|0||1:31|61,62,63,0,",
+            vec!["a".repeat(230); 10].join("|")
+        );
+        let at_limit = format!("{config}{}", "x".repeat(2700 - config.len()));
+        let message = |options: &str| format!("1\nask\n61\n62\n\n\noptions.v1 {}\n", hex(options));
+        for suffix in ["", "|v1:1:31:61,62"] {
+            assert!(parse(&message(&format!("{at_limit}{suffix}"))).is_some());
+            assert!(parse(&message(&format!("{at_limit}x{suffix}"))).is_none());
+        }
+        let oversized = format!("{}|v1:1:31:{}", at_limit, "a".repeat(16000));
+        assert!(parse(&message(&oversized)).is_none());
     }
 
     #[test]

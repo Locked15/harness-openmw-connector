@@ -57,7 +57,7 @@ end
 local frame=load()
 local function check(bits, fields)
     local prefix, hex=root.name:match('^OMWSE_Dialogue_v1_([01]+)_([0-9a-f]+)$')
-    assert(bits==prefix and (#fields==19 or #fields==20))
+    assert(bits==prefix and (#fields==19 or #fields==20 or #fields==22))
     assert(hex:gsub('..',function(s) return string.char(tonumber(s,16)) end)==table.concat(fields,'|'))
 end
 local values={'auto','','en','','','','','','','','','','','0','0','1','','0',''}
@@ -175,4 +175,67 @@ values[20]='3:30783131'
 change('Dialogue',npc,'9,61,0,50','0')
 values[20]=nil
 change(nil,nil,'','0')
+assert(registered.remember:get('remember')==false)
+assert(script.engineHandlers.onSave()==nil)
+local assets=package.loaded['openmw.ui']
+local create=assets.create
+local sinks={}
+assets.TYPE.TextEdit='edit'
+assets.create=function(layout)
+    if layout.name:match('^OMWSE_Dialogue_v1_') then return create(layout) end
+    assert(not sinks[layout.name] and not layout.props.visible and layout.props.ignorePointerEvents)
+    sinks[layout.name]=layout
+    layout.destroy=function() sinks[layout.name]=nil end
+    return layout
+end
+npc.recordId,npc.sendEvent='guard',function() end
+player.enabled,player.cell,player.isValid=true,cell,npc.isValid
+types.Player={objectIsInstance=function(p) return p==player end}
+npc.position=setmetatable({},{__sub=function() return {length=function() return 30 end} end})
+registered.enabled:set('enabled',true)
+local function start(seq,turns)
+    mode='Dialogue'
+    script.eventHandlers.UiModeChanged{newMode=mode,arg=npc}
+    values[17],values[20]='9,61,0,50',seq..':30783131'
+    if turns then values[21],values[22]='','v1:'..values[20]..':'..turns end
+    frame(.02)
+    check('100',values)
+    local box=sinks['OMWSE_Dialogue_Journal_v1_'..seq]
+    if turns then return assert(box).events.textChanged end
+    assert(box==nil)
+end
+local function close()
+    mode=nil
+    script.eventHandlers.UiModeChanged{oldMode='Dialogue'}
+    assert(not next(sinks))
+    values[21],values[22]=nil,nil
+end
+start(4)
+close()
+registered.remember:set('remember',true)
+local first=start(5,'')
+first('1 61 62')
+first('1 61 62')
+frame(1)
+check('100',values)
+close()
+local slot=script.engineHandlers.onSave()
+first('2 62 63')
+local second=start(6,'61,62')
+npc.id='0x12'
+second('3 63 64')
+npc.id='0x11'
+second('4 64 65')
+close()
+start(7,'61,62;64,65')
+script.engineHandlers.onLoad(slot)
+assert(not next(sinks))
+local current=start(8,'61,62')
+registered.remember:set('remember',false)
+current('5 64 65')
+assert(script.engineHandlers.onSave()==nil)
+script.engineHandlers.onLoad(slot)
+registered.remember:set('remember',true)
+start(9,'')
+close()
 print('Project Harness settings passed')
